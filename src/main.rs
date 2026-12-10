@@ -3,19 +3,11 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use blip::hotkey::{default_hotkey, EguiWakeSink, HotkeyWorkerGuard, VisibilityState};
+use blip::hotkey::{
+    default_hotkey, spawn_hotkey_thread, EguiWakeSink, UiCommandSink, VisibilityState,
+};
 use blip::shell::{build_native_options, BlipApp};
 use global_hotkey::GlobalHotKeyManager;
-
-#[cfg(target_os = "windows")]
-fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let handle = cc.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
-        _ => None,
-    }
-}
 
 fn run() -> Result<(), String> {
     // Must be initialized and kept alive on the main thread (macOS & Win32 message-loop requirement).
@@ -37,14 +29,13 @@ fn run() -> Result<(), String> {
         "Blip",
         native_options,
         Box::new(move |cc| {
-            let sink = EguiWakeSink::new(
-                cc.egui_ctx.clone(),
-                #[cfg(target_os = "windows")]
-                extract_win32_hwnd(cc),
-            );
-            let worker =
-                HotkeyWorkerGuard::spawn(hotkey_id, Arc::clone(&visibility_for_app), sink)?;
-            Ok(Box::new(BlipApp::new(visibility_for_app, Some(worker))))
+            let sink: Arc<dyn UiCommandSink> = Arc::new(EguiWakeSink::from_creation_context(cc));
+            let _hotkey_thread = spawn_hotkey_thread(
+                hotkey_id,
+                Arc::clone(&visibility_for_app),
+                Arc::clone(&sink),
+            )?;
+            Ok(Box::new(BlipApp::new(visibility_for_app, sink)))
         }),
     )
     .map_err(|err| format!("eframe runtime error: {err}"));

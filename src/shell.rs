@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use crate::hotkey::{HotkeyWorkerGuard, VisibilityState};
+use crate::hotkey::{UiCommandSink, VisibilityState};
 
 pub const PANEL_WIDTH: f32 = 480.0;
 pub const PANEL_HEIGHT: f32 = 360.0;
-const OFFSCREEN_BOOT_POS: [f32; 2] = [-10_000.0, -10_000.0];
-const DEFAULT_SUMMON_POS: [f32; 2] = [240.0, 160.0];
-const SEARCH_INPUT_ID: &str = "blip_search_input";
+pub const DEFAULT_SUMMON_X: f32 = 240.0;
+pub const DEFAULT_SUMMON_Y: f32 = 160.0;
+const HIDDEN_IDLE_SIZE: [f32; 2] = [1.0, 1.0];
+const OFFSCREEN_IDLE_POS: [f32; 2] = [-10_000.0, -10_000.0];
 
 /// Builds Blip's `eframe::NativeOptions` enforcing the `glow` renderer, hidden borderless
 /// always-on-top tool-window geometry, and macOS `Accessory` activation policy.
@@ -18,9 +19,8 @@ pub fn build_native_options() -> eframe::NativeOptions {
         .with_active(true)
         .with_taskbar(false)
         .with_always_on_top()
-        .with_resizable(false)
-        .with_inner_size([PANEL_WIDTH, PANEL_HEIGHT])
-        .with_position(OFFSCREEN_BOOT_POS);
+        .with_inner_size(HIDDEN_IDLE_SIZE)
+        .with_position(OFFSCREEN_IDLE_POS);
 
     let event_loop_builder: Option<eframe::EventLoopBuilderHook> = Some(Box::new(|builder| {
         #[cfg(target_os = "macos")]
@@ -39,43 +39,39 @@ pub fn build_native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        dithering: false,
+        persist_window: false,
         event_loop_builder,
         ..Default::default()
     }
 }
 
-/// Core `eframe::App` shell coordinating hidden startup, hotkey wakeups, keyboard input focus,
+/// Core `eframe::App` shell coordinating hidden startup, hotkey wakeups,
 /// and `Esc` / generation-guarded focus-loss dismissal.
 pub struct BlipApp {
     visibility: Arc<VisibilityState>,
-    query: String,
+    sink: Arc<dyn UiCommandSink>,
     first_frame_settled: bool,
-    positioned_generation: Option<u64>,
-    _hotkey_worker: Option<HotkeyWorkerGuard>,
+    needs_idle_compact: bool,
 }
 
 impl BlipApp {
-    pub fn new(visibility: Arc<VisibilityState>, hotkey_worker: Option<HotkeyWorkerGuard>) -> Self {
+    pub fn new(visibility: Arc<VisibilityState>, sink: Arc<dyn UiCommandSink>) -> Self {
         Self {
             visibility,
-            query: String::new(),
+            sink,
             first_frame_settled: false,
-            positioned_generation: None,
-            _hotkey_worker: hotkey_worker,
+            needs_idle_compact: false,
         }
     }
 
-    pub fn visibility(&self) -> &Arc<VisibilityState> {
-        &self.visibility
-    }
-
-    fn dismiss_from_ui(&self, ctx: &egui::Context, expected_generation: u64) {
+    fn dismiss_from_ui(&mut self, expected_generation: u64) {
         if self
             .visibility
             .dismiss_generation(Some(expected_generation))
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            ctx.request_repaint();
+            self.needs_idle_compact = true;
+            self.sink.set_panel_visible(false);
         }
     }
 
@@ -85,32 +81,31 @@ impl BlipApp {
 
         // `eframe 0.29.1` unconditionally calls `window.set_visible(true)` in `post_rendering`
         // on frame 1 before processing `viewport_output`. Emitting `Visible(false)` on frame 1
-        // while positioned offscreen ensures Blip stays hidden at startup without flashing.
+        // ensures Blip immediately returns to hidden state at startup.
         if !self.first_frame_settled {
             self.first_frame_settled = true;
             if !snap.visible {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.needs_idle_compact = true;
+                self.sink.set_panel_visible(false);
                 return;
             }
         }
 
         if !snap.visible {
+            if self.needs_idle_compact {
+                self.needs_idle_compact = false;
+                #[cfg(target_os = "macos")]
+                crate::hotkey::release_idle_allocator_pages();
+            }
             return;
         }
-
-        if self.positioned_generation != Some(snap.generation) {
-            self.positioned_generation = Some(snap.generation);
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                DEFAULT_SUMMON_POS[0],
-                DEFAULT_SUMMON_POS[1],
-            )));
-        }
+        self.needs_idle_compact = true;
 
         let (escape_pressed, viewport_focused) =
             ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.viewport().focused));
 
         if escape_pressed {
-            self.dismiss_from_ui(ctx, snap.generation);
+            self.dismiss_from_ui(snap.generation);
             return;
         }
 
@@ -119,25 +114,14 @@ impl BlipApp {
                 self.visibility.arm_focus_loss(snap.generation);
             }
             Some(false) if snap.armed_for_focus_loss => {
-                self.dismiss_from_ui(ctx, snap.generation);
+                self.dismiss_from_ui(snap.generation);
                 return;
             }
             _ => {}
         }
 
-        let search_id = egui::Id::new(SEARCH_INPUT_ID);
         egui::CentralPanel::default().show(ctx, |ui| {
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .id(search_id)
-                    .hint_text("Type to filter clipboard history… (Esc to close)")
-                    .desired_width(f32::INFINITY),
-            );
-            if !response.has_focus() {
-                ui.memory_mut(|m| m.request_focus(search_id));
-            }
-            ui.separator();
-            ui.label("Blip shell ready — press Esc or hotkey to hide.");
+            ui.label("Blip");
         });
     }
 }
@@ -151,6 +135,7 @@ impl eframe::App for BlipApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkey::tests::RecordingSink;
 
     fn run_pass(
         app: &mut BlipApp,
@@ -160,14 +145,6 @@ mod tests {
         ctx.run(raw_input, |ctx| {
             app.step_ui(ctx);
         })
-    }
-
-    fn root_commands(output: &egui::FullOutput) -> &[egui::ViewportCommand] {
-        &output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .expect("root viewport output present")
-            .commands
     }
 
     #[test]
@@ -184,7 +161,7 @@ mod tests {
         );
         assert_eq!(
             opts.viewport.inner_size,
-            Some(egui::vec2(PANEL_WIDTH, PANEL_HEIGHT))
+            Some(egui::vec2(HIDDEN_IDLE_SIZE[0], HIDDEN_IDLE_SIZE[1]))
         );
         assert!(opts.event_loop_builder.is_some());
     }
@@ -192,41 +169,20 @@ mod tests {
     #[test]
     fn first_frame_reasserts_hidden_viewport_to_override_eframe_first_frame_show() {
         let visibility = Arc::new(VisibilityState::new());
-        let mut app = BlipApp::new(Arc::clone(&visibility), None);
-        let ctx = egui::Context::default();
-
-        let out = run_pass(&mut app, &ctx, egui::RawInput::default());
-        assert!(!visibility.is_visible());
-        assert!(
-            root_commands(&out).contains(&egui::ViewportCommand::Visible(false)),
-            "expected first frame to emit Visible(false), got {:?}",
-            root_commands(&out)
-        );
-    }
-
-    #[test]
-    fn summon_positions_panel_onscreen_and_autofocuses_search_input() {
-        let visibility = Arc::new(VisibilityState::new());
-        let mut app = BlipApp::new(Arc::clone(&visibility), None);
+        let sink = Arc::new(RecordingSink::default());
+        let mut app = BlipApp::new(Arc::clone(&visibility), sink.clone());
         let ctx = egui::Context::default();
 
         let _ = run_pass(&mut app, &ctx, egui::RawInput::default());
-        assert!(visibility.toggle());
-
-        let out = run_pass(&mut app, &ctx, egui::RawInput::default());
-        assert!(
-            root_commands(&out).contains(&egui::ViewportCommand::OuterPosition(egui::pos2(
-                DEFAULT_SUMMON_POS[0],
-                DEFAULT_SUMMON_POS[1],
-            )))
-        );
-        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(SEARCH_INPUT_ID))));
+        assert!(!visibility.is_visible());
+        assert_eq!(sink.recorded(), vec![false]);
     }
 
     #[test]
-    fn escape_dismisses_visible_panel_and_emits_visible_false() {
+    fn escape_dismisses_visible_panel_and_dispatches_hide_to_sink() {
         let visibility = Arc::new(VisibilityState::new());
-        let mut app = BlipApp::new(Arc::clone(&visibility), None);
+        let sink = Arc::new(RecordingSink::default());
+        let mut app = BlipApp::new(Arc::clone(&visibility), sink.clone());
         let ctx = egui::Context::default();
 
         let _ = run_pass(&mut app, &ctx, egui::RawInput::default());
@@ -241,15 +197,16 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
 
-        let out = run_pass(&mut app, &ctx, esc_input);
+        let _ = run_pass(&mut app, &ctx, esc_input);
         assert!(!visibility.is_visible());
-        assert!(root_commands(&out).contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(sink.recorded(), vec![false, false]);
     }
 
     #[test]
     fn focus_loss_does_not_self_dismiss_on_unfocused_wakeup_frame_until_focus_is_observed() {
         let visibility = Arc::new(VisibilityState::new());
-        let mut app = BlipApp::new(Arc::clone(&visibility), None);
+        let sink = Arc::new(RecordingSink::default());
+        let mut app = BlipApp::new(Arc::clone(&visibility), sink.clone());
         let ctx = egui::Context::default();
 
         let _ = run_pass(&mut app, &ctx, egui::RawInput::default());
@@ -273,17 +230,17 @@ mod tests {
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .focused = Some(false);
-        let wakeup_out = run_pass(&mut app, &ctx, unfocused_in.clone());
+        let _ = run_pass(&mut app, &ctx, unfocused_in.clone());
         assert!(
             visibility.is_visible(),
             "panel must NOT self-dismiss on unfocused wakeup frame"
         );
-        assert!(!root_commands(&wakeup_out).contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(sink.recorded(), vec![false]);
 
         // Once focus is acquired in Session 2, subsequent focus loss MUST dismiss the panel.
         let _ = run_pass(&mut app, &ctx, focused_in);
-        let blur_out = run_pass(&mut app, &ctx, unfocused_in);
+        let _ = run_pass(&mut app, &ctx, unfocused_in);
         assert!(!visibility.is_visible());
-        assert!(root_commands(&blur_out).contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(sink.recorded(), vec![false, false]);
     }
 }
