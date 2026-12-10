@@ -143,17 +143,19 @@ impl WatcherGuard {
         suppression: Arc<SuppressionRegistry>,
         on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, String> {
+        let store = ClipboardStore::open(&db_path)?;
+        let ingestor = ClipboardIngestor::new(store, suppression, on_change);
         #[cfg(target_os = "macos")]
         {
-            macos::start_watcher(db_path, suppression, on_change)
+            macos::start_watcher(ingestor)
         }
         #[cfg(target_os = "windows")]
         {
-            windows::start_watcher(db_path, suppression, on_change)
+            windows::start_watcher(ingestor)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = (db_path, suppression, on_change);
+            let _ = ingestor;
             Ok(Self { join_handle: None })
         }
     }

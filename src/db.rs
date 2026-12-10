@@ -143,6 +143,19 @@ impl ClipboardStore {
                     LIMIT 200
                 );
             END;
+
+            CREATE TABLE IF NOT EXISTS identity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                public_key BLOB NOT NULL,
+                secret_key BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS trusted_peers (
+                peer_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                public_key BLOB NOT NULL,
+                paired_at_ms INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
@@ -246,6 +259,85 @@ impl ClipboardStore {
         Ok(rows > 0)
     }
 
+    pub fn save_identity(
+        &self,
+        public_key: &[u8; 32],
+        secret_key: &[u8; 32],
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO identity (id, public_key, secret_key) VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET public_key = excluded.public_key, secret_key = excluded.secret_key",
+                params![public_key.as_slice(), secret_key.as_slice()],
+            )
+            .map_err(|e| format!("failed to save identity: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_identity(&self) -> Result<Option<([u8; 32], [u8; 32])>, String> {
+        use rusqlite::OptionalExtension as _;
+        self.conn
+            .query_row(
+                "SELECT public_key, secret_key FROM identity WHERE id = 1",
+                [],
+                |r| {
+                    let pk: Vec<u8> = r.get(0)?;
+                    let sk: Vec<u8> = r.get(1)?;
+                    Ok((pk, sk))
+                },
+            )
+            .optional()
+            .map_err(|e| format!("failed to load identity: {e}"))?
+            .map(|(pk, sk)| {
+                let pk_arr: [u8; 32] = pk
+                    .try_into()
+                    .map_err(|_| "corrupt identity public_key length".to_owned())?;
+                let sk_arr: [u8; 32] = sk
+                    .try_into()
+                    .map_err(|_| "corrupt identity secret_key length".to_owned())?;
+                Ok((pk_arr, sk_arr))
+            })
+            .transpose()
+    }
+
+    pub fn upsert_trusted_peer(
+        &self,
+        peer_id: &str,
+        display_name: &str,
+        public_key: &[u8; 32],
+        paired_at_ms: i64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO trusted_peers (peer_id, display_name, public_key, paired_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(peer_id) DO UPDATE SET
+                     display_name = excluded.display_name,
+                     public_key = excluded.public_key,
+                     paired_at_ms = excluded.paired_at_ms",
+                params![peer_id, display_name, public_key.as_slice(), paired_at_ms],
+            )
+            .map_err(|e| format!("failed to upsert trusted peer: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_trusted_peer_key(&self, peer_id: &str) -> Result<Option<[u8; 32]>, String> {
+        use rusqlite::OptionalExtension as _;
+        self.conn
+            .query_row(
+                "SELECT public_key FROM trusted_peers WHERE peer_id = ?1",
+                params![peer_id],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to query trusted peer: {e}"))?
+            .map(|pk| {
+                pk.try_into()
+                    .map_err(|_| "corrupt peer public_key length".to_owned())
+            })
+            .transpose()
+    }
+
     pub fn pragma_journal_mode(&self) -> Result<String, String> {
         self.conn
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
@@ -342,5 +434,26 @@ mod tests {
             InsertOutcome::Inserted
         );
         assert_eq!(store.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn store_persists_identity_and_trusted_peer_keys() {
+        let store = ClipboardStore::open_in_memory().unwrap();
+        assert!(store.load_identity().unwrap().is_none());
+
+        let pub_key = [7u8; 32];
+        let sec_key = [9u8; 32];
+        store.save_identity(&pub_key, &sec_key).unwrap();
+        assert_eq!(store.load_identity().unwrap(), Some((pub_key, sec_key)));
+
+        let peer_key = [3u8; 32];
+        store
+            .upsert_trusted_peer("peer-1", "MacBook", &peer_key, 1234)
+            .unwrap();
+        assert_eq!(
+            store.get_trusted_peer_key("peer-1").unwrap(),
+            Some(peer_key)
+        );
+        assert_eq!(store.get_trusted_peer_key("missing").unwrap(), None);
     }
 }

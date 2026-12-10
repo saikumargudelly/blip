@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -9,19 +8,13 @@ use std::time::Duration;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 
-use crate::db::{ClipboardStore, MAX_ENTRY_BYTES};
+use crate::db::MAX_ENTRY_BYTES;
 
-use super::{is_concealed_macos_types, ClipboardIngestor, SuppressionRegistry, WatcherGuard};
+use super::{is_concealed_macos_types, ClipboardIngestor, WatcherGuard};
 
 const MACOS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-pub fn start_watcher(
-    db_path: PathBuf,
-    suppression: Arc<SuppressionRegistry>,
-    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<WatcherGuard, String> {
-    let store = ClipboardStore::open(&db_path)?;
-    let ingestor = ClipboardIngestor::new(store, suppression, on_change);
+pub fn start_watcher(ingestor: ClipboardIngestor) -> Result<WatcherGuard, String> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop_flag);
 

@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc,
@@ -20,12 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW,
 };
 
-use crate::db::{ClipboardStore, MAX_ENTRY_BYTES};
+use crate::db::MAX_ENTRY_BYTES;
 
-use super::{
-    decode_bounded_utf16, should_skip_windows_clipboard, ClipboardIngestor, SuppressionRegistry,
-    WatcherGuard,
-};
+use super::{decode_bounded_utf16, should_skip_windows_clipboard, ClipboardIngestor, WatcherGuard};
 
 const CF_UNICODETEXT_U32: u32 = 13;
 const OPEN_CLIPBOARD_RETRIES: usize = 5;
@@ -60,13 +56,7 @@ pub fn post_quit_to_thread(thread_id: u32) {
     }
 }
 
-pub fn start_watcher(
-    db_path: PathBuf,
-    suppression: Arc<SuppressionRegistry>,
-    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<WatcherGuard, String> {
-    let store = ClipboardStore::open(&db_path)?;
-    let ingestor = ClipboardIngestor::new(store, suppression, on_change);
+pub fn start_watcher(ingestor: ClipboardIngestor) -> Result<WatcherGuard, String> {
     let thread_id = Arc::new(AtomicU32::new(0));
     let thread_id_worker = Arc::clone(&thread_id);
 
@@ -164,6 +154,33 @@ fn open_clipboard_with_retry(hwnd: HWND) -> Option<ClipboardLockGuard> {
     None
 }
 
+unsafe fn with_locked_clipboard_bytes<T>(
+    format: u32,
+    min_bytes: usize,
+    max_bytes: usize,
+    f: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    if IsClipboardFormatAvailable(format).is_err() {
+        return None;
+    }
+    let handle = GetClipboardData(format).ok()?;
+    let hmem = HGLOBAL(handle.0);
+    if hmem.0.is_null() {
+        return None;
+    }
+    let byte_size = GlobalSize(hmem);
+    if byte_size < min_bytes || byte_size > max_bytes {
+        return None;
+    }
+    let ptr = GlobalLock(hmem);
+    if ptr.is_null() {
+        return None;
+    }
+    let _lock = GlobalLockGuard(hmem);
+    let bytes = std::slice::from_raw_parts(ptr as *const u8, byte_size);
+    Some(f(bytes))
+}
+
 fn read_can_include_history_flag(fmt_can_include: u32) -> Option<u32> {
     if fmt_can_include == 0 {
         return None;
@@ -173,20 +190,11 @@ fn read_can_include_history_flag(fmt_can_include: u32) -> Option<u32> {
         if IsClipboardFormatAvailable(fmt_can_include).is_err() {
             return None;
         }
-        let Ok(handle) = GetClipboardData(fmt_can_include) else {
-            return Some(0); // Fail-closed if format is present but unreadable.
-        };
-        let hmem = HGLOBAL(handle.0);
-        if hmem.0.is_null() || GlobalSize(hmem) < std::mem::size_of::<u32>() {
-            return Some(0);
-        }
-        let ptr = GlobalLock(hmem);
-        if ptr.is_null() {
-            return Some(0);
-        }
-        let _lock = GlobalLockGuard(hmem);
-        let value = std::ptr::read_unaligned(ptr as *const u32);
-        Some(value)
+        // Fail-closed (`Some(0)`) if format is present but unreadable or < 4 bytes.
+        with_locked_clipboard_bytes(fmt_can_include, std::mem::size_of::<u32>(), 64, |bytes| {
+            u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        })
+        .or(Some(0))
     }
 }
 
@@ -208,28 +216,19 @@ fn handle_clipboard_update(
             return;
         }
 
-        if IsClipboardFormatAvailable(CF_UNICODETEXT_U32).is_err() {
-            return;
-        }
-        let Ok(handle) = GetClipboardData(CF_UNICODETEXT_U32) else {
-            return;
-        };
-        let hmem = HGLOBAL(handle.0);
-        if hmem.0.is_null() {
-            return;
-        }
-        let byte_size = GlobalSize(hmem);
-        if byte_size < 2 || byte_size > (MAX_ENTRY_BYTES + 1) * 2 {
-            return;
-        }
-        let ptr = GlobalLock(hmem);
-        if ptr.is_null() {
-            return;
-        }
-        let _lock = GlobalLockGuard(hmem);
-        let units = std::slice::from_raw_parts(ptr as *const u16, byte_size / 2);
-        if let Some(text) = decode_bounded_utf16(units) {
-            let _ = ingestor.ingest_text(&text);
-        }
+        with_locked_clipboard_bytes(CF_UNICODETEXT_U32, 2, (MAX_ENTRY_BYTES + 1) * 2, |bytes| {
+            let unit_count = bytes.len() / 2;
+            let mut units = Vec::with_capacity(unit_count);
+            for chunk in bytes.chunks_exact(2) {
+                let u = u16::from_ne_bytes([chunk[0], chunk[1]]);
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            if let Some(text) = decode_bounded_utf16(&units) {
+                let _ = ingestor.ingest_text(&text);
+            }
+        });
     }
 }
