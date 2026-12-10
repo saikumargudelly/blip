@@ -6,6 +6,7 @@ use rusqlite::{params, Connection};
 
 pub const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 pub const MAX_HISTORY_ITEMS: usize = 200;
+pub type IdentityKeypair = ([u8; 32], [u8; 32]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryOrigin {
@@ -274,7 +275,7 @@ impl ClipboardStore {
         Ok(())
     }
 
-    pub fn load_identity(&self) -> Result<Option<([u8; 32], [u8; 32])>, String> {
+    pub fn load_identity(&self) -> Result<Option<IdentityKeypair>, String> {
         use rusqlite::OptionalExtension as _;
         self.conn
             .query_row(
