@@ -47,3 +47,13 @@ windows = { version = "0.57", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[package.metadata.bundle]
+name = "Blip"
+identifier = "com.blip.app"
+short_description = "Ultra-lightweight keyboard-driven clipboard manager and LAN sync utility"
+
+[package.metadata.bundle.macos]
+minimum_system_version = "13.0"
+info_plist_exts = ["packaging/macos/Info.plist.inc"]
+

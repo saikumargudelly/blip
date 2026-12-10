@@ -24,6 +24,7 @@ use crate::db::{
 pub const MDNS_SERVICE_TYPE: &str = "_blip-sync._tcp.local.";
 pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PAIRING_WINDOW_TTL: Duration = Duration::from_secs(60);
 const MAX_PAIRING_ATTEMPTS: u32 = 5;
 const MAX_FRAME_BYTES: usize = MAX_ENTRY_BYTES + 4096;
@@ -181,26 +182,28 @@ async fn write_frame(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> 
     .map_err(|_| "socket write timed out".to_owned())?
 }
 
+async fn read_frame_raw(stream: &mut TcpStream, max_len: usize) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| format!("read length failed: {e}"))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > max_len {
+        return Err(format!("invalid frame length: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| format!("read payload failed: {e}"))?;
+    Ok(buf)
+}
+
 async fn read_frame(stream: &mut TcpStream, max_len: usize) -> Result<Vec<u8>, String> {
-    tokio::time::timeout(IO_TIMEOUT, async {
-        let mut len_buf = [0u8; 4];
-        stream
-            .read_exact(&mut len_buf)
-            .await
-            .map_err(|e| format!("read length failed: {e}"))?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len == 0 || len > max_len {
-            return Err(format!("invalid frame length: {len}"));
-        }
-        let mut buf = vec![0u8; len];
-        stream
-            .read_exact(&mut buf)
-            .await
-            .map_err(|e| format!("read payload failed: {e}"))?;
-        Ok(buf)
-    })
-    .await
-    .map_err(|_| "socket read timed out".to_owned())?
+    tokio::time::timeout(IO_TIMEOUT, read_frame_raw(stream, max_len))
+        .await
+        .map_err(|_| "socket read timed out".to_owned())?
 }
 
 fn compute_pair_mac(shared_key: &[u8], role: &[u8], pubkey: &[u8; 32], name: &str) -> [u8; 32] {
@@ -345,15 +348,20 @@ async fn write_noise_chunked(
     Ok(())
 }
 
-async fn read_noise_chunked(
+async fn read_noise_chunked_with_frame_timeout(
     stream: &mut TcpStream,
     transport: &mut TransportState,
     max_total_bytes: usize,
+    enforce_per_frame_io_timeout: bool,
 ) -> Result<Vec<u8>, String> {
     let mut plain_buf = vec![0u8; NOISE_BUF_BYTES];
     let mut out = Vec::new();
     loop {
-        let frame = read_frame(stream, NOISE_BUF_BYTES).await?;
+        let frame = if enforce_per_frame_io_timeout {
+            read_frame(stream, NOISE_BUF_BYTES).await?
+        } else {
+            read_frame_raw(stream, NOISE_BUF_BYTES).await?
+        };
         let n = transport
             .read_message(&frame, &mut plain_buf)
             .map_err(|e| format!("noise decrypt failed: {e}"))?;
@@ -371,6 +379,14 @@ async fn read_noise_chunked(
         }
     }
     Ok(out)
+}
+
+async fn read_noise_chunked(
+    stream: &mut TcpStream,
+    transport: &mut TransportState,
+    max_total_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    read_noise_chunked_with_frame_timeout(stream, transport, max_total_bytes, true).await
 }
 
 fn build_noise_auth_proof(local_identity: &SigningKey, noise_static_pub: &[u8]) -> Vec<u8> {
@@ -530,9 +546,19 @@ pub async fn send_clipboard_entry_noise(
     Ok(())
 }
 
-/// Handles an inbound TCP connection (`MODE_PAIR` or `MODE_SYNC`).
+struct InboundContext<'a> {
+    local_identity: &'a SigningKey,
+    local_name: &'a str,
+    pairing: &'a PairingCoordinator,
+    store: &'a Arc<Mutex<ClipboardStore>>,
+    remote_dirty: &'a AtomicBool,
+    on_remote_insert: Option<&'a Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Handles an inbound TCP connection (`MODE_PAIR` or `MODE_SYNC`) with a 60s
+/// sleep-resilient stream read timeout.
 pub async fn handle_inbound_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     local_identity: &SigningKey,
     local_name: &str,
     pairing: &PairingCoordinator,
@@ -540,6 +566,28 @@ pub async fn handle_inbound_connection(
     remote_dirty: &AtomicBool,
     on_remote_insert: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(), String> {
+    let ctx = InboundContext {
+        local_identity,
+        local_name,
+        pairing,
+        store,
+        remote_dirty,
+        on_remote_insert,
+    };
+    handle_inbound_connection_with_timeout(stream, &ctx, STREAM_IDLE_TIMEOUT).await
+}
+
+async fn handle_inbound_connection_with_timeout(
+    mut stream: TcpStream,
+    ctx: &InboundContext<'_>,
+    stream_read_timeout: Duration,
+) -> Result<(), String> {
+    let local_identity = ctx.local_identity;
+    let local_name = ctx.local_name;
+    let pairing = ctx.pairing;
+    let store = ctx.store;
+    let remote_dirty = ctx.remote_dirty;
+    let on_remote_insert = ctx.on_remote_insert;
     let mode_frame = read_frame(&mut stream, 16).await?;
     match mode_frame.first().copied() {
         Some(MODE_PAIR) => {
@@ -636,27 +684,49 @@ pub async fn handle_inbound_connection(
             let auth_payload = build_noise_auth_proof(local_identity, &keypair.public);
             write_noise_chunked(&mut stream, &mut transport, &auth_payload).await?;
 
-            let raw_payload =
-                read_noise_chunked(&mut stream, &mut transport, MAX_ENTRY_BYTES).await?;
-            let text = String::from_utf8(raw_payload)
-                .map_err(|_| "remote payload is not valid UTF-8".to_owned())?;
-            if text.is_empty() || text.len() > MAX_ENTRY_BYTES {
-                return Ok(());
-            }
+            loop {
+                let raw_payload = match tokio::time::timeout(
+                    stream_read_timeout,
+                    read_noise_chunked_with_frame_timeout(
+                        &mut stream,
+                        &mut transport,
+                        MAX_ENTRY_BYTES,
+                        false,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(payload)) => payload,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        eprintln!(
+                            "blip-sync: Noise_XX stream read timed out after {}s; dropping dead socket",
+                            stream_read_timeout.as_secs()
+                        );
+                        break;
+                    }
+                };
 
-            let inserted = {
-                let guard = store.lock().unwrap_or_else(|e| e.into_inner());
-                // Top-of-stack hash deduplication: ignore if matches current top entry.
-                if guard.top_hash()? == Some(hash_content(&text)) {
-                    return Ok(());
+                let text = String::from_utf8(raw_payload)
+                    .map_err(|_| "remote payload is not valid UTF-8".to_owned())?;
+                if text.is_empty() || text.len() > MAX_ENTRY_BYTES {
+                    continue;
                 }
-                // Persist with EntryOrigin::Remote (never re-broadcast).
-                guard.insert_entry(&text, now_epoch_ms(), EntryOrigin::Remote)?
-            };
-            if inserted == InsertOutcome::Inserted {
-                remote_dirty.store(true, Ordering::Release);
-                if let Some(cb) = on_remote_insert {
-                    cb();
+
+                let inserted = {
+                    let guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                    // Top-of-stack hash deduplication: ignore if matches current top entry.
+                    if guard.top_hash()? == Some(hash_content(&text)) {
+                        continue;
+                    }
+                    // Persist with EntryOrigin::Remote (never re-broadcast).
+                    guard.insert_entry(&text, now_epoch_ms(), EntryOrigin::Remote)?
+                };
+                if inserted == InsertOutcome::Inserted {
+                    remote_dirty.store(true, Ordering::Release);
+                    if let Some(cb) = on_remote_insert {
+                        cb();
+                    }
                 }
             }
             Ok(())
@@ -1174,5 +1244,90 @@ mod tests {
         assert_eq!(resolve_pair_target("abcd1234", &discovered), Some(addr));
         assert_eq!(resolve_pair_target("192.168.1.50", &discovered), Some(addr));
         assert_eq!(resolve_pair_target("unknown", &discovered), None);
+    }
+
+    #[tokio::test]
+    async fn inbound_noise_stream_breaks_gracefully_on_idle_timeout() {
+        let store_a = Arc::new(Mutex::new(ClipboardStore::open_in_memory().unwrap()));
+        let store_b = Arc::new(Mutex::new(ClipboardStore::open_in_memory().unwrap()));
+        let id_a = {
+            let g = store_a.lock().unwrap();
+            load_or_create_identity(&g).unwrap()
+        };
+        let id_b = {
+            let g = store_b.lock().unwrap();
+            load_or_create_identity(&g).unwrap()
+        };
+        let pub_a = id_a.verifying_key().to_bytes();
+        let pub_b = id_b.verifying_key().to_bytes();
+        store_a
+            .lock()
+            .unwrap()
+            .upsert_trusted_peer(&peer_id_from_pubkey(&pub_b), "B", &pub_b, 1)
+            .unwrap();
+        store_b
+            .lock()
+            .unwrap()
+            .upsert_trusted_peer(&peer_id_from_pubkey(&pub_a), "A", &pub_a, 1)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pairing = Arc::new(PairingCoordinator::new());
+        let dirty = Arc::new(AtomicBool::new(false));
+
+        let server = tokio::spawn({
+            let id_b = id_b.clone();
+            let pairing = Arc::clone(&pairing);
+            let store_b = Arc::clone(&store_b);
+            let dirty = Arc::clone(&dirty);
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ctx = InboundContext {
+                    local_identity: &id_b,
+                    local_name: "B",
+                    pairing: &pairing,
+                    store: &store_b,
+                    remote_dirty: &dirty,
+                    on_remote_insert: None,
+                };
+                handle_inbound_connection_with_timeout(stream, &ctx, Duration::from_millis(30))
+                    .await
+            }
+        });
+
+        // Connect and complete Noise_XX handshake + auth, then leave socket silently stalled.
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        write_frame(&mut client, &[MODE_SYNC]).await.unwrap();
+        let builder = Builder::new(NOISE_PATTERN.parse().unwrap());
+        let keypair = builder.generate_keypair().unwrap();
+        let mut hs = builder
+            .local_private_key(&keypair.private)
+            .build_initiator()
+            .unwrap();
+        let mut buf = vec![0u8; NOISE_BUF_BYTES];
+        let n = hs.write_message(&[], &mut buf).unwrap();
+        write_frame(&mut client, &buf[..n]).await.unwrap();
+        let msg2 = read_frame(&mut client, NOISE_BUF_BYTES).await.unwrap();
+        let _ = hs.read_message(&msg2, &mut buf).unwrap();
+        let n = hs.write_message(&[], &mut buf).unwrap();
+        write_frame(&mut client, &buf[..n]).await.unwrap();
+        let remote_static = hs.get_remote_static().unwrap().to_vec();
+        let mut transport = hs.into_transport_mode().unwrap();
+        let auth = build_noise_auth_proof(&id_a, &keypair.public);
+        write_noise_chunked(&mut client, &mut transport, &auth)
+            .await
+            .unwrap();
+        let peer_auth = read_noise_chunked(&mut client, &mut transport, 256)
+            .await
+            .unwrap();
+        verify_noise_auth_proof(&peer_auth, &remote_static, &store_a).unwrap();
+
+        // Keep `client` open without sending data; server must time out cleanly and return Ok(()).
+        let srv_res = tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("server did not hang")
+            .unwrap();
+        assert_eq!(srv_res, Ok(()));
     }
 }

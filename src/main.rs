@@ -112,7 +112,34 @@ fn run() -> Result<(), String> {
     run_result
 }
 
+#[cfg(target_os = "macos")]
+fn ensure_macos_accessibility_trusted() {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrustedWithOptions(options: *const core::ffi::c_void) -> bool;
+    }
+
+    // SAFETY: Passing NULL queries current Accessibility trust without spawning a duplicate
+    // system prompt dialog.
+    let trusted = unsafe { AXIsProcessTrustedWithOptions(core::ptr::null()) };
+    if !trusted {
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "display alert \"Blip Requires Accessibility Access\" message \"Blip needs Accessibility permissions to simulate Cmd+V paste shortcuts. Grant access in System Settings -> Privacy & Security -> Accessibility, then relaunch Blip.\" as critical buttons {\"Open Settings\"} default button \"Open Settings\"",
+            ])
+            .status();
+        let _ = std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .status();
+        std::process::exit(1);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    ensure_macos_accessibility_trusted();
+
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
