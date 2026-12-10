@@ -13,11 +13,38 @@ pub const PANEL_HEIGHT: f32 = 360.0;
 const HIDDEN_IDLE_SIZE: [f32; 2] = [1.0, 1.0];
 const OFFSCREEN_IDLE_POS: [f32; 2] = [-10_000.0, -10_000.0];
 const SEARCH_INPUT_ID: &str = "blip_search_input";
-const GLASS_CORNER_RADIUS: f32 = 12.0;
+pub const GLASS_CORNER_RADIUS: f32 = 12.0;
 const ROW_CORNER_RADIUS: f32 = 6.0;
 const FOOTER_HEIGHT: f32 = 22.0;
 
 pub type PasteLauncher = Box<dyn Fn(String, Arc<AtomicBool>) + Send + Sync>;
+
+struct GlassPalette {
+    text_primary: egui::Color32,
+    text_muted: egui::Color32,
+    pill_bg: egui::Color32,
+    pill_stroke: egui::Color32,
+}
+
+impl GlassPalette {
+    fn from_theme(dark_mode: bool) -> Self {
+        if dark_mode {
+            Self {
+                text_primary: egui::Color32::from_white_alpha(238),
+                text_muted: egui::Color32::from_white_alpha(135),
+                pill_bg: egui::Color32::from_white_alpha(14),
+                pill_stroke: egui::Color32::from_white_alpha(24),
+            }
+        } else {
+            Self {
+                text_primary: egui::Color32::from_black_alpha(230),
+                text_muted: egui::Color32::from_black_alpha(130),
+                pill_bg: egui::Color32::from_black_alpha(12),
+                pill_stroke: egui::Color32::from_black_alpha(22),
+            }
+        }
+    }
+}
 
 /// Returns the outer Liquid Glass `egui::Frame` for `CentralPanel`.
 pub fn glass_panel_frame(dark_mode: bool, has_native_backdrop: bool) -> egui::Frame {
@@ -331,33 +358,14 @@ impl BlipApp {
         let dark_mode = ctx.style().visuals.dark_mode;
         let has_native_backdrop = self.platform.has_native_backdrop();
         let panel_frame = glass_panel_frame(dark_mode, has_native_backdrop);
-        let text_primary = if dark_mode {
-            egui::Color32::from_white_alpha(238)
-        } else {
-            egui::Color32::from_black_alpha(230)
-        };
-        let text_muted = if dark_mode {
-            egui::Color32::from_white_alpha(135)
-        } else {
-            egui::Color32::from_black_alpha(130)
-        };
-        let pill_bg = if dark_mode {
-            egui::Color32::from_white_alpha(14)
-        } else {
-            egui::Color32::from_black_alpha(12)
-        };
-        let pill_stroke = if dark_mode {
-            egui::Color32::from_white_alpha(24)
-        } else {
-            egui::Color32::from_black_alpha(22)
-        };
+        let palette = GlassPalette::from_theme(dark_mode);
 
         egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ctx, |ui| {
                 egui::Frame {
-                    fill: pill_bg,
-                    stroke: egui::Stroke::new(1.0_f32, pill_stroke),
+                    fill: palette.pill_bg,
+                    stroke: egui::Stroke::new(1.0_f32, palette.pill_stroke),
                     rounding: egui::Rounding::same(8.0),
                     inner_margin: egui::Margin::symmetric(10.0, 7.0),
                     ..Default::default()
@@ -367,7 +375,7 @@ impl BlipApp {
                         egui::TextEdit::singleline(&mut self.query)
                             .id(search_id)
                             .frame(false)
-                            .text_color(text_primary)
+                            .text_color(palette.text_primary)
                             .hint_text("Search history or /pair, /peers…")
                             .desired_width(f32::INFINITY),
                     );
@@ -383,13 +391,17 @@ impl BlipApp {
                     ui.add_space(6.0);
                     egui::Frame {
                         fill: glass_row_fill(dark_mode, true, false),
-                        stroke: egui::Stroke::new(1.0_f32, pill_stroke),
+                        stroke: egui::Stroke::new(1.0_f32, palette.pill_stroke),
                         rounding: egui::Rounding::same(ROW_CORNER_RADIUS),
                         inner_margin: egui::Margin::symmetric(8.0, 5.0),
                         ..Default::default()
                     }
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(banner).small().color(text_primary));
+                        ui.label(
+                            egui::RichText::new(banner)
+                                .small()
+                                .color(palette.text_primary),
+                        );
                     });
                 }
 
@@ -408,7 +420,6 @@ impl BlipApp {
                             let age = format_relative_age(now_ms, entry.copied_at_ms);
                             let is_remote = entry.origin == "remote";
 
-                            let row_id = ui.make_persistent_id(entry.id);
                             let row_rect = egui::Rect::from_min_size(
                                 ui.cursor().min,
                                 egui::vec2(ui.available_width(), 28.0),
@@ -416,7 +427,7 @@ impl BlipApp {
                             let hovered = ui.rect_contains_pointer(row_rect);
                             let fill = glass_row_fill(dark_mode, is_selected, hovered);
                             let row_stroke = if is_selected {
-                                egui::Stroke::new(1.0_f32, pill_stroke)
+                                egui::Stroke::new(1.0_f32, palette.pill_stroke)
                             } else {
                                 egui::Stroke::NONE
                             };
@@ -435,12 +446,17 @@ impl BlipApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.label(
-                                                egui::RichText::new(&age).small().color(text_muted),
+                                                egui::RichText::new(&age)
+                                                    .small()
+                                                    .color(palette.text_muted),
                                             );
                                             if is_remote {
                                                 egui::Frame {
-                                                    fill: pill_bg,
-                                                    stroke: egui::Stroke::new(1.0_f32, pill_stroke),
+                                                    fill: palette.pill_bg,
+                                                    stroke: egui::Stroke::new(
+                                                        1.0_f32,
+                                                        palette.pill_stroke,
+                                                    ),
                                                     rounding: egui::Rounding::same(4.0),
                                                     inner_margin: egui::Margin::symmetric(5.0, 1.0),
                                                     ..Default::default()
@@ -449,7 +465,7 @@ impl BlipApp {
                                                     ui.label(
                                                         egui::RichText::new("LAN")
                                                             .small()
-                                                            .color(text_primary),
+                                                            .color(palette.text_primary),
                                                     );
                                                 });
                                             }
@@ -459,7 +475,7 @@ impl BlipApp {
                                                     ui.add(
                                                         egui::Label::new(
                                                             egui::RichText::new(&preview)
-                                                                .color(text_primary),
+                                                                .color(palette.text_primary),
                                                         )
                                                         .truncate(),
                                                     );
@@ -471,7 +487,6 @@ impl BlipApp {
                             })
                             .response;
 
-                            let _ = row_id;
                             if is_selected {
                                 resp.scroll_to_me(Some(egui::Align::Center));
                             }
@@ -484,7 +499,11 @@ impl BlipApp {
                     let legend = "↑↓ select  ·  ↵ paste  ·  ⌘⌫ delete  ·  esc close";
                     #[cfg(not(target_os = "macos"))]
                     let legend = "↑↓ select  ·  ↵ paste  ·  Ctrl+Del delete  ·  esc close";
-                    ui.label(egui::RichText::new(legend).small().color(text_muted));
+                    ui.label(
+                        egui::RichText::new(legend)
+                            .small()
+                            .color(palette.text_muted),
+                    );
                 });
             });
     }
@@ -866,6 +885,19 @@ mod tests {
 
     #[test]
     fn liquid_glass_frame_clear_color_and_relative_age_match_spec() {
+        use eframe::App as _;
+
+        let visibility = Arc::new(VisibilityState::new());
+        let sink = Arc::new(RecordingSink::default());
+        let platform = Arc::new(RecordingPlatformWindow::default());
+        let store = ClipboardStore::open_in_memory().unwrap();
+        let suppression = Arc::new(SuppressionRegistry::new());
+        let app = BlipApp::new(visibility, sink, platform, store, suppression, None);
+        assert_eq!(
+            app.clear_color(&egui::Visuals::dark()),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+
         let frame = glass_panel_frame(true, true);
         assert_eq!(frame.fill, egui::Color32::TRANSPARENT);
         assert_eq!(frame.rounding, egui::Rounding::same(12.0));

@@ -16,7 +16,6 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::{clamp_origin_to_work_area, PlatformWindow, WorkArea};
 
 const KEY_RESIGN_TIMEOUT: Duration = Duration::from_millis(100);
-const GLASS_CORNER_RADIUS: f64 = 12.0;
 
 declare_class!(
     /// Non-activating `NSPanel` subclass injected over `winit`'s `WinitWindow` so Blip
@@ -120,10 +119,11 @@ impl MacOsPlatformWindow {
             panel.setBackgroundColor(Some(&clear));
             panel.setHasShadow(true);
 
-            let effect_view = NSVisualEffectView::initWithFrame(
-                mtm.alloc::<NSVisualEffectView>(),
-                ns_view.bounds(),
-            );
+            let frame = ns_view
+                .superview()
+                .map_or_else(|| ns_view.bounds(), |_| ns_view.frame());
+            let effect_view =
+                NSVisualEffectView::initWithFrame(mtm.alloc::<NSVisualEffectView>(), frame);
             effect_view.setMaterial(NSVisualEffectMaterial::Popover);
             effect_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
             effect_view.setState(NSVisualEffectState::Active);
@@ -134,14 +134,23 @@ impl MacOsPlatformWindow {
             effect_view.setWantsLayer(true);
             let layer: Option<Retained<AnyObject>> = msg_send_id![&effect_view, layer];
             if let Some(ref layer) = layer {
-                let _: () = msg_send![layer, setCornerRadius: GLASS_CORNER_RADIUS];
+                let radius = f64::from(crate::shell::GLASS_CORNER_RADIUS);
+                let _: () = msg_send![layer, setCornerRadius: radius];
                 let _: () = msg_send![layer, setMasksToBounds: true];
             }
-            ns_view.addSubview_positioned_relativeTo(
-                &effect_view,
-                NSWindowOrderingMode::NSWindowBelow,
-                None,
-            );
+            if let Some(superview) = ns_view.superview() {
+                superview.addSubview_positioned_relativeTo(
+                    &effect_view,
+                    NSWindowOrderingMode::NSWindowBelow,
+                    Some(ns_view),
+                );
+            } else {
+                ns_view.addSubview_positioned_relativeTo(
+                    &effect_view,
+                    NSWindowOrderingMode::NSWindowBelow,
+                    None,
+                );
+            }
             let _ = panel.makeFirstResponder(Some(ns_view));
         }
 

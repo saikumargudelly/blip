@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -38,6 +38,16 @@ impl WindowsPlatformWindow {
         }
     }
 
+    unsafe fn set_dwm_i32_attr(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: i32) -> bool {
+        DwmSetWindowAttribute(
+            hwnd,
+            attr,
+            (&raw const value).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_ok()
+    }
+
     fn apply_dwm_acrylic(own_hwnd: isize) -> bool {
         if own_hwnd == 0 {
             return false;
@@ -54,23 +64,8 @@ impl WindowsPlatformWindow {
                 cyBottomHeight: -1,
             };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-
-            let corner_pref = DWMWCP_ROUND.0;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const corner_pref).cast::<core::ffi::c_void>(),
-                std::mem::size_of::<i32>() as u32,
-            );
-
-            let backdrop_type = DWMSBT_TRANSIENTWINDOW.0;
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&raw const backdrop_type).cast::<core::ffi::c_void>(),
-                std::mem::size_of::<i32>() as u32,
-            )
-            .is_ok()
+            let _ = Self::set_dwm_i32_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
+            Self::set_dwm_i32_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW.0)
         }
     }
 
