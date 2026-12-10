@@ -14,7 +14,6 @@ const CLIPBOARD_WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasteOutcome {
     Injected { primary_was_held: bool },
-    AbortedFocusRestore,
     AbortedModifierDrainTimeout,
 }
 
@@ -63,8 +62,8 @@ impl ModifierInspector for OsModifierInspector {
         #[cfg(target_os = "macos")]
         {
             let flags = macos_event_flags();
-            // Shift (1<<17), Control (1<<18), Alternate/Option (1<<19). Do NOT drain Command (1<<20).
-            (flags & ((1 << 17) | (1 << 18) | (1 << 19))) != 0
+            // Drain Shift (1<<17) and Option/Alt (1<<19) only; never drain Cmd (1<<20) or Ctrl (1<<18).
+            (flags & ((1 << 17) | (1 << 19))) != 0
         }
         #[cfg(target_os = "windows")]
         {
@@ -360,5 +359,52 @@ mod tests {
         assert_eq!(outcome, PasteOutcome::AbortedModifierDrainTimeout);
         assert_eq!(*injector.observed_primary_held.lock().unwrap(), None);
         let _ = Instant::now();
+    }
+
+    #[test]
+    fn paste_pipeline_aborts_on_stage2_focus_restore_failure_and_supports_released_primary() {
+        let suppression = SuppressionRegistry::new();
+        let failing_platform = FakePlatform {
+            events: Mutex::new(Vec::new()),
+            restore_ok: false,
+        };
+        assert!(!run_stages_1_and_2(
+            "blocked-paste",
+            &suppression,
+            &failing_platform
+        ));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let writer = FakeWriter {
+            events: Arc::clone(&events),
+        };
+        let modifiers = FakeModifiers {
+            events: Arc::clone(&events),
+            non_primary_polls_before_release: 0,
+            polls: AtomicUsize::new(0),
+            primary_held: false,
+        };
+        let injector = FakeInjector {
+            events: Arc::clone(&events),
+            observed_primary_held: Mutex::new(None),
+        };
+
+        let outcome = run_stages_3_to_5(
+            "released-primary",
+            &writer,
+            &modifiers,
+            &injector,
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            PasteOutcome::Injected {
+                primary_was_held: false
+            }
+        );
+        assert_eq!(*injector.observed_primary_held.lock().unwrap(), Some(false));
     }
 }

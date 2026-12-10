@@ -2,7 +2,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 use crate::db::ClipboardStore;
 use crate::hotkey::{UiCommandSink, VisibilityState};
-use crate::paste::{run_stages_1_and_2, spawn_paste_background};
+use crate::paste::spawn_paste_background;
 use crate::picker::PickerState;
 use crate::platform::PlatformWindow;
 use crate::watcher::{SuppressionRegistry, WatcherGuard};
@@ -118,16 +118,19 @@ impl BlipApp {
         }
     }
 
-    fn dismiss_from_ui(&mut self, expected_generation: u64, restore_focus: bool) {
+    fn dismiss_from_ui(&mut self, expected_generation: u64, restore_focus: bool) -> bool {
         if self
             .visibility
             .dismiss_generation(Some(expected_generation))
         {
             self.was_visible = false;
             self.needs_idle_compact = true;
-            self.platform.hide_and_restore_focus(restore_focus);
+            self.picker.clear_for_idle();
+            let restored = self.platform.hide_and_restore_focus(restore_focus);
             self.sink.set_panel_visible(false);
+            return restored;
         }
+        false
     }
 
     /// Executes one UI pass against `ctx` (invoked by `eframe::App::update` and directly in tests).
@@ -152,6 +155,7 @@ impl BlipApp {
                 // Hotkey-toggle hide occurred on background thread; perform main-thread OS hide & restore.
                 self.was_visible = false;
                 self.needs_idle_compact = true;
+                self.picker.clear_for_idle();
                 self.platform.hide_and_restore_focus(true);
             }
             if self.needs_idle_compact {
@@ -228,15 +232,11 @@ impl BlipApp {
 
         if enter_pressed {
             if let Some(payload) = self.picker.selected_entry().map(|e| e.content.clone()) {
-                if self.visibility.dismiss_generation(Some(snap.generation)) {
-                    self.was_visible = false;
-                    self.needs_idle_compact = true;
-                    self.sink.set_panel_visible(false);
-                    if run_stages_1_and_2(&payload, &self.suppression, self.platform.as_ref()) {
-                        (self.paste_launcher)(payload, Arc::clone(&self.paste_in_flight));
-                    }
-                    return;
+                self.suppression.suppress_text(&payload);
+                if self.dismiss_from_ui(snap.generation, true) {
+                    (self.paste_launcher)(payload, Arc::clone(&self.paste_in_flight));
                 }
+                return;
             }
         }
 
@@ -305,6 +305,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingPlatformWindow {
         events: Mutex<Vec<String>>,
+        fail_restore: bool,
     }
 
     impl RecordingPlatformWindow {
@@ -329,7 +330,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(format!("hide:restore={restore_focus}"));
-            true
+            !self.fail_restore
         }
 
         fn clear_stored_foreground(&self) {
@@ -560,5 +561,46 @@ mod tests {
             platform.recorded(),
             vec!["hide:restore=false", "show:480x360", "hide:restore=true"]
         );
+    }
+
+    #[test]
+    fn enter_aborts_paste_launcher_when_focus_restore_fails() {
+        let visibility = Arc::new(VisibilityState::new());
+        let sink = Arc::new(RecordingSink::default());
+        let platform = Arc::new(RecordingPlatformWindow {
+            events: Mutex::new(Vec::new()),
+            fail_restore: true,
+        });
+        let store = ClipboardStore::open_in_memory().unwrap();
+        store
+            .insert_entry("only-item", 100, EntryOrigin::Local)
+            .unwrap();
+        let suppression = Arc::new(SuppressionRegistry::new());
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+        let pasted_cb = Arc::clone(&pasted);
+
+        let mut app = BlipApp::with_paste_launcher(
+            Arc::clone(&visibility),
+            sink,
+            platform,
+            store,
+            suppression,
+            None,
+            Box::new(move |payload, _flag| {
+                pasted_cb.lock().unwrap().push(payload);
+            }),
+        );
+        let ctx = egui::Context::default();
+        let _ = run_pass(&mut app, &ctx, egui::RawInput::default());
+        assert!(visibility.toggle());
+        let _ = run_pass(&mut app, &ctx, egui::RawInput::default());
+        let _ = run_pass(
+            &mut app,
+            &ctx,
+            key_event(egui::Key::Enter, egui::Modifiers::NONE),
+        );
+
+        assert!(!visibility.is_visible());
+        assert!(pasted.lock().unwrap().is_empty());
     }
 }

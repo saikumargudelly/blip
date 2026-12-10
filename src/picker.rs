@@ -9,7 +9,7 @@ pub struct PickerState {
     entries: Vec<ClipboardEntry>,
     filtered_indices: Vec<usize>,
     selected: usize,
-    matcher: Matcher,
+    matcher: Option<Matcher>,
     utf32_buf: Vec<char>,
 }
 
@@ -22,12 +22,21 @@ impl Default for PickerState {
 impl PickerState {
     pub fn new() -> Self {
         Self {
-            entries: Vec::with_capacity(MAX_HISTORY_ITEMS),
-            filtered_indices: Vec::with_capacity(MAX_HISTORY_ITEMS),
+            entries: Vec::new(),
+            filtered_indices: Vec::new(),
             selected: 0,
-            matcher: Matcher::new(Config::DEFAULT),
+            matcher: None,
             utf32_buf: Vec::new(),
         }
+    }
+
+    /// Releases cached entries and `nucleo-matcher` slab memory when the panel hides.
+    pub fn clear_for_idle(&mut self) {
+        self.entries = Vec::new();
+        self.filtered_indices = Vec::new();
+        self.utf32_buf = Vec::new();
+        self.matcher = None;
+        self.selected = 0;
     }
 
     pub fn load_from_store(&mut self, store: &ClipboardStore, query: &str) -> Result<(), String> {
@@ -41,17 +50,24 @@ impl PickerState {
         self.refilter(query);
     }
 
+    fn clamp_selection(&mut self) {
+        self.selected = self
+            .selected
+            .min(self.filtered_indices.len().saturating_sub(1));
+    }
+
     pub fn refilter(&mut self, query: &str) {
         self.filtered_indices.clear();
         let trimmed = query.trim();
         if trimmed.is_empty() {
             self.filtered_indices.extend(0..self.entries.len());
-            self.selected = self
-                .selected
-                .min(self.filtered_indices.len().saturating_sub(1));
+            self.clamp_selection();
             return;
         }
 
+        let matcher = self
+            .matcher
+            .get_or_insert_with(|| Matcher::new(Config::DEFAULT));
         let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
         let mut scored: Vec<(u32, usize)> = self
             .entries
@@ -60,9 +76,7 @@ impl PickerState {
             .filter_map(|(idx, entry)| {
                 self.utf32_buf.clear();
                 let haystack = Utf32Str::new(&entry.content, &mut self.utf32_buf);
-                pattern
-                    .score(haystack, &mut self.matcher)
-                    .map(|score| (score, idx))
+                pattern.score(haystack, matcher).map(|score| (score, idx))
             })
             .collect();
 
@@ -70,9 +84,7 @@ impl PickerState {
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         self.filtered_indices
             .extend(scored.into_iter().map(|(_, idx)| idx));
-        self.selected = self
-            .selected
-            .min(self.filtered_indices.len().saturating_sub(1));
+        self.clamp_selection();
     }
 
     pub fn move_selection(&mut self, delta: isize) {
