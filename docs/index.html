@@ -153,11 +153,29 @@
     <div class="grid">
       <div class="card">
         <h3>Sub-40 MB Footprint</h3>
-        <p>Built in Rust with egui (glow) and native OS compositors—no Electron, no Tauri, no webviews.</p>
+        <p>Native macOS AppKit (<code>NSPanel</code> + <code>NSTableView</code>) and Windows <code>egui</code> (<code>glow</code>)—no Electron, no Tauri, no webviews.</p>
+      </div>
+      <div class="card">
+        <h3>Image Clipping</h3>
+        <p>Captures screenshots and copied images with 200 px thumbnails, a 20-item bounded cache, 5 MiB per-image cap, and 100 MiB SQLite budget (macOS).</p>
+      </div>
+      <div class="card">
+        <h3>Zero-Config 1-Tap LAN Sync</h3>
+        <p>Automatic mDNS + UDP beacon discovery with 1-tap pairing and encrypted <code>Noise_XX</code> + <code>ed25519</code> sync—zero cloud.</p>
+      </div>
+      <div class="card">
+        <h3>Custom Global Shortcut</h3>
+        <p>Click-to-record <code>⌘ + key</code> shortcut in Preferences (default <code>⌘⌥V</code> / <code>Ctrl+Alt+V</code>) with instant live rebinding.</p>
       </div>
       <div class="card">
         <h3>Liquid Glass &amp; Accordion</h3>
-        <p>Native macOS vibrancy and Windows Acrylic with smooth hover-triggered multiline &amp; color previews.</p>
+        <p>Native macOS vibrancy and Windows Acrylic with 0.18s hover-expanded previews, hex color swatches, and <code>URL</code>/<code>JSON</code>/<code>Multiline</code> badges.</p>
+      </div>
+      <div class="card">
+        <h3>Privacy-First</h3>
+        <p>Automatically ignores password manager concealed/transient items, stores everything locally in SQLite WAL, and supports instant Clear All.</p>
+      </div>
+    </div>
       </div>
       <div class="card">
         <h3>Encrypted LAN Sync</h3>
