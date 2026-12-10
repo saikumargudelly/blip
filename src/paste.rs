@@ -54,6 +54,23 @@ impl ClipboardWriter for ArboardClipboardWriter {
     }
 }
 
+/// Clears the OS clipboard with bounded retry on transient lock contention.
+pub fn clear_os_clipboard() -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..CLIPBOARD_WRITE_RETRIES {
+        match arboard::Clipboard::new().and_then(|mut cb| cb.clear()) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = err.to_string();
+                if attempt + 1 < CLIPBOARD_WRITE_RETRIES {
+                    thread::sleep(CLIPBOARD_WRITE_RETRY_DELAY);
+                }
+            }
+        }
+    }
+    Err(format!("arboard clear failed: {last_err}"))
+}
+
 /// Production physical modifier inspector (`CGEventSourceFlagsState` on macOS, `GetAsyncKeyState` on Windows).
 pub struct OsModifierInspector;
 

@@ -1,28 +1,48 @@
+use std::collections::HashSet;
 use std::sync::{atomic::AtomicBool, Arc};
 
-use crate::db::{now_epoch_ms, ClipboardStore};
-use crate::hotkey::{UiCommandSink, VisibilityState};
-use crate::paste::spawn_paste_background;
+use crate::db::{AppConfig, ClipboardStore, SearchMode, TrustedPeer};
+use crate::hotkey::{
+    default_hotkey, format_hotkey_display, hotkey_from_egui_chord, serialize_hotkey,
+    HotkeyRebinder, UiCommandSink, VisibilityState, CONFIG_KEY_GLOBAL_HOTKEY,
+};
+use crate::paste::{
+    clear_os_clipboard, spawn_paste_background, ArboardClipboardWriter, ClipboardWriter,
+};
 use crate::picker::PickerState;
 use crate::platform::PlatformWindow;
 use crate::sync::{parse_slash_command, SlashCommand, SyncGuard, SyncHandle};
 use crate::watcher::{SuppressionRegistry, WatcherGuard};
+use global_hotkey::hotkey::HotKey;
 
 pub const PANEL_WIDTH: f32 = 480.0;
 pub const PANEL_HEIGHT: f32 = 360.0;
+pub const PREFS_WIDTH: f32 = 500.0;
+pub const PREFS_HEIGHT: f32 = 420.0;
 const HIDDEN_IDLE_SIZE: [f32; 2] = [1.0, 1.0];
 const OFFSCREEN_IDLE_POS: [f32; 2] = [-10_000.0, -10_000.0];
 const SEARCH_INPUT_ID: &str = "blip_search_input";
 pub const GLASS_CORNER_RADIUS: f32 = 12.0;
 const ROW_CORNER_RADIUS: f32 = 6.0;
-const FOOTER_HEIGHT: f32 = 22.0;
+const FOOTER_HEIGHT: f32 = 28.0;
 
 pub type PasteLauncher = Box<dyn Fn(String, Arc<AtomicBool>) + Send + Sync>;
+pub type ClipboardClearer = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+pub type AutoLaunchSetter = Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PreferencesTab {
+    #[default]
+    General,
+    Storage,
+    Appearance,
+    Ignore,
+    LanSync,
+}
 
 struct GlassPalette {
     text_primary: egui::Color32,
     text_muted: egui::Color32,
-    pill_bg: egui::Color32,
     pill_stroke: egui::Color32,
 }
 
@@ -32,14 +52,12 @@ impl GlassPalette {
             Self {
                 text_primary: egui::Color32::from_white_alpha(238),
                 text_muted: egui::Color32::from_white_alpha(135),
-                pill_bg: egui::Color32::from_white_alpha(14),
                 pill_stroke: egui::Color32::from_white_alpha(24),
             }
         } else {
             Self {
                 text_primary: egui::Color32::from_black_alpha(230),
                 text_muted: egui::Color32::from_black_alpha(130),
-                pill_bg: egui::Color32::from_black_alpha(12),
                 pill_stroke: egui::Color32::from_black_alpha(22),
             }
         }
@@ -141,12 +159,27 @@ pub struct BlipApp {
     platform: Arc<dyn PlatformWindow>,
     store: ClipboardStore,
     suppression: Arc<SuppressionRegistry>,
-    _watcher: Option<WatcherGuard>,
+    watcher: Option<WatcherGuard>,
     sync_handle: Option<SyncHandle>,
     _sync_guard: Option<SyncGuard>,
+    trusted_peer_ids: HashSet<String>,
+    cached_trusted_peers: Vec<TrustedPeer>,
+    cached_db_count: usize,
     picker: PickerState,
     paste_in_flight: Arc<AtomicBool>,
     paste_launcher: PasteLauncher,
+    clipboard_clearer: ClipboardClearer,
+    auto_launch_setter: AutoLaunchSetter,
+    hotkey_rebinder: Option<Box<dyn HotkeyRebinder>>,
+    current_hotkey: HotKey,
+    config: AppConfig,
+    show_preferences: bool,
+    prefs_tab: PreferencesTab,
+    recording_hotkey: bool,
+    recorded_hotkey_draft: Option<HotKey>,
+    ignore_input: String,
+    pair_target_input: String,
+    pair_pin_input: String,
     query: String,
     status_banner: Option<String>,
     first_frame_settled: bool,
@@ -181,6 +214,22 @@ impl BlipApp {
         self
     }
 
+    pub fn with_hotkey_rebinder(mut self, rebinder: Box<dyn HotkeyRebinder>) -> Self {
+        self.current_hotkey = rebinder.current_hotkey();
+        self.hotkey_rebinder = Some(rebinder);
+        self
+    }
+
+    pub fn with_clipboard_clearer(mut self, clearer: ClipboardClearer) -> Self {
+        self.clipboard_clearer = clearer;
+        self
+    }
+
+    pub fn with_auto_launch_setter(mut self, setter: AutoLaunchSetter) -> Self {
+        self.auto_launch_setter = setter;
+        self
+    }
+
     pub fn with_paste_launcher(
         visibility: Arc<VisibilityState>,
         sink: Arc<dyn UiCommandSink>,
@@ -190,24 +239,70 @@ impl BlipApp {
         watcher: Option<WatcherGuard>,
         paste_launcher: PasteLauncher,
     ) -> Self {
+        let config = store.load_app_config();
+        let mut picker = PickerState::new();
+        picker.set_search_mode(config.search_mode);
+        picker.set_history_limit(config.history_limit);
         Self {
             visibility,
             sink,
             platform,
             store,
             suppression,
-            _watcher: watcher,
+            watcher,
             sync_handle: None,
             _sync_guard: None,
-            picker: PickerState::new(),
+            trusted_peer_ids: HashSet::new(),
+            cached_trusted_peers: Vec::new(),
+            cached_db_count: 0,
+            picker,
             paste_in_flight: Arc::new(AtomicBool::new(false)),
             paste_launcher,
+            clipboard_clearer: Box::new(clear_os_clipboard),
+            auto_launch_setter: Box::new(|_| Ok(())),
+            hotkey_rebinder: None,
+            current_hotkey: default_hotkey(),
+            config,
+            show_preferences: false,
+            prefs_tab: PreferencesTab::General,
+            recording_hotkey: false,
+            recorded_hotkey_draft: None,
+            ignore_input: String::new(),
+            pair_target_input: String::new(),
+            pair_pin_input: String::new(),
             query: String::new(),
             status_banner: None,
             first_frame_settled: false,
             was_visible: false,
             summoned_generation: None,
             needs_idle_compact: false,
+        }
+    }
+
+    fn set_preferences_open(&mut self, ctx: &egui::Context, open: bool) {
+        self.show_preferences = open;
+        self.recording_hotkey = false;
+        self.recorded_hotkey_draft = None;
+        let (w, h) = if open {
+            self.cached_db_count = self.store.count().unwrap_or(0);
+            self.refresh_trusted_peers();
+            (PREFS_WIDTH, PREFS_HEIGHT)
+        } else {
+            (PANEL_WIDTH, PANEL_HEIGHT)
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+        self.platform.reclamp_to_screen(w, h);
+    }
+
+    fn paste_or_copy_payload(&mut self, expected_generation: u64, payload: String) {
+        self.suppression.suppress_text(&payload);
+        if self.config.paste_automatically {
+            if self.dismiss_from_ui(expected_generation, true) {
+                (self.paste_launcher)(payload, Arc::clone(&self.paste_in_flight));
+            }
+        } else {
+            let _ = ArboardClipboardWriter.write_text(&payload);
+            self.dismiss_from_ui(expected_generation, true);
         }
     }
 
@@ -266,8 +361,13 @@ impl BlipApp {
             self.summoned_generation = Some(snap.generation);
             self.query.clear();
             self.status_banner = None;
+            self.show_preferences = false;
+            self.recording_hotkey = false;
+            self.recorded_hotkey_draft = None;
             self.picker.set_selected(0);
             let _ = self.picker.load_from_store(&self.store, &self.query);
+            self.cached_db_count = self.store.count().unwrap_or(0);
+            self.refresh_trusted_peers();
             self.platform
                 .show_near_cursor(PANEL_WIDTH, PANEL_HEIGHT, ctx.pixels_per_point());
         } else if self
@@ -276,6 +376,7 @@ impl BlipApp {
             .is_some_and(SyncHandle::take_remote_dirty)
         {
             let _ = self.picker.load_from_store(&self.store, &self.query);
+            self.cached_db_count = self.store.count().unwrap_or(0);
         }
 
         if let Some(msg) = self
@@ -284,18 +385,22 @@ impl BlipApp {
             .and_then(SyncHandle::take_status_message)
         {
             self.status_banner = Some(msg);
+            self.refresh_trusted_peers();
         }
 
         let (
             escape_pressed,
+            toggle_prefs_key,
             up,
             down,
             delete_item,
             enter_pressed,
+            quick_paste_idx,
             has_text_input,
             viewport_focused,
         ) = ctx.input_mut(|i| {
             let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            let prefs_key = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma);
             let up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
                 || i.consume_key(egui::Modifiers::CTRL, egui::Key::P);
             let down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
@@ -306,51 +411,106 @@ impl BlipApp {
             #[cfg(not(target_os = "macos"))]
             let del = i.consume_key(egui::Modifiers::CTRL, egui::Key::Delete);
             let enter = i.key_pressed(egui::Key::Enter) && !i.modifiers.shift && !i.modifiers.alt;
+
+            const NUM_KEYS: [egui::Key; 9] = [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+                egui::Key::Num9,
+            ];
+            let mut quick_idx = None;
+            for (idx, key) in NUM_KEYS.into_iter().enumerate() {
+                if i.consume_key(egui::Modifiers::COMMAND, key) {
+                    quick_idx = Some(idx);
+                    break;
+                }
+            }
+
             let typed = i.events.iter().any(|e| matches!(e, egui::Event::Text(_)));
             let focused = i.viewport().focused;
-            (esc, up, down, del, enter, typed, focused)
+            (
+                esc, prefs_key, up, down, del, enter, quick_idx, typed, focused,
+            )
         });
 
-        if escape_pressed {
-            self.dismiss_from_ui(snap.generation, true);
-            return;
-        }
-
-        match viewport_focused {
-            Some(true) if !snap.armed_for_focus_loss => {
-                self.visibility.arm_focus_loss(snap.generation);
-            }
-            Some(false) if snap.armed_for_focus_loss => {
-                self.platform.clear_stored_foreground();
-                self.dismiss_from_ui(snap.generation, false);
+        if self.recording_hotkey {
+            let (mods, keys_down) = ctx.input(|i| (i.modifiers, i.keys_down.clone()));
+            if escape_pressed {
+                self.recording_hotkey = false;
                 return;
             }
-            _ => {}
-        }
-
-        if up {
-            self.picker.move_selection(-1);
-        }
-        if down {
-            self.picker.move_selection(1);
-        }
-        if delete_item {
-            let _ = self.picker.delete_selected(&self.store, &self.query);
-        }
-
-        if enter_pressed {
-            if let Some(cmd) = parse_slash_command(&self.query) {
-                self.handle_slash_command(cmd);
-                self.query.clear();
-                self.picker.refilter("");
-                return;
+            if let Some(captured) = hotkey_from_egui_chord(mods, &keys_down) {
+                self.recorded_hotkey_draft = Some(captured);
+                self.recording_hotkey = false;
             }
-            if let Some(payload) = self.picker.selected_entry().map(|e| e.content.clone()) {
-                self.suppression.suppress_text(&payload);
-                if self.dismiss_from_ui(snap.generation, true) {
-                    (self.paste_launcher)(payload, Arc::clone(&self.paste_in_flight));
+        } else {
+            if toggle_prefs_key {
+                self.set_preferences_open(ctx, !self.show_preferences);
+            }
+            if escape_pressed {
+                if self.show_preferences {
+                    self.set_preferences_open(ctx, false);
+                    return;
                 }
+                self.dismiss_from_ui(snap.generation, true);
                 return;
+            }
+
+            match viewport_focused {
+                Some(true) if !snap.armed_for_focus_loss => {
+                    self.visibility.arm_focus_loss(snap.generation);
+                }
+                Some(false) if snap.armed_for_focus_loss => {
+                    self.platform.clear_stored_foreground();
+                    self.dismiss_from_ui(snap.generation, false);
+                    return;
+                }
+                _ => {}
+            }
+
+            if !self.show_preferences {
+                if up {
+                    self.picker.move_selection(-1);
+                }
+                if down {
+                    self.picker.move_selection(1);
+                }
+                if delete_item {
+                    let _ = self.picker.delete_selected(&self.store, &self.query);
+                    self.cached_db_count = self.store.count().unwrap_or(0);
+                }
+
+                if self.config.show_quick_paste_numbers {
+                    if let Some(idx) = quick_paste_idx {
+                        let quick_payload = self
+                            .picker
+                            .filtered_entries()
+                            .nth(idx)
+                            .map(|(_, entry)| entry.content.clone());
+                        if let Some(payload) = quick_payload {
+                            self.paste_or_copy_payload(snap.generation, payload);
+                            return;
+                        }
+                    }
+                }
+
+                if enter_pressed {
+                    if let Some(cmd) = parse_slash_command(&self.query) {
+                        self.handle_slash_command(cmd);
+                        self.query.clear();
+                        self.picker.refilter("");
+                        return;
+                    }
+                    if let Some(payload) = self.picker.selected_entry().map(|e| e.content.clone()) {
+                        self.paste_or_copy_payload(snap.generation, payload);
+                        return;
+                    }
+                }
             }
         }
 
@@ -359,36 +519,208 @@ impl BlipApp {
         let has_native_backdrop = self.platform.has_native_backdrop();
         let panel_frame = glass_panel_frame(dark_mode, has_native_backdrop);
         let palette = GlassPalette::from_theme(dark_mode);
+        let sep_color = if dark_mode {
+            egui::Color32::from_white_alpha(20)
+        } else {
+            egui::Color32::from_black_alpha(20)
+        };
+        let hint_color = if dark_mode {
+            egui::Color32::from_white_alpha(100)
+        } else {
+            egui::Color32::from_black_alpha(100)
+        };
+
+        ctx.style_mut(|style| {
+            style.text_styles.insert(
+                egui::TextStyle::Body,
+                egui::FontId::new(14.0, egui::FontFamily::Proportional),
+            );
+        });
 
         egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ctx, |ui| {
-                egui::Frame {
-                    fill: palette.pill_bg,
-                    stroke: egui::Stroke::new(1.0_f32, palette.pill_stroke),
-                    rounding: egui::Rounding::same(8.0),
-                    inner_margin: egui::Margin::symmetric(10.0, 7.0),
-                    ..Default::default()
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                ui.visuals_mut().widgets.noninteractive.bg_fill = egui::Color32::TRANSPARENT;
+
+                let brand_color = if dark_mode {
+                    egui::Color32::from_white_alpha(120)
+                } else {
+                    egui::Color32::from_black_alpha(120)
+                };
+
+                let mut text_edit_rect = egui::Rect::NOTHING;
+                let mut right_icons_left_x = f32::INFINITY;
+                let mut clear_clicked = false;
+                let mut toggle_prefs = false;
+                let header_frame_resp = egui::Frame::none()
+                    .inner_margin(egui::Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if self.show_preferences {
+                                let back_svg = egui::Image::from_bytes(
+                                    "bytes://arrow_left.svg",
+                                    include_bytes!("../assets/arrow-left.svg"),
+                                )
+                                .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                .tint(palette.text_primary);
+                                let back_btn = ui
+                                    .add(egui::Button::image(back_svg).frame(false))
+                                    .on_hover_text("Back to clipboard")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                ui.add_space(8.0);
+                                let title_btn = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new("Preferences")
+                                                .strong()
+                                                .size(15.0)
+                                                .color(palette.text_primary),
+                                        )
+                                        .selectable(false)
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if back_btn.clicked() || title_btn.clicked() {
+                                    toggle_prefs = true;
+                                }
+                                text_edit_rect = back_btn.rect.union(title_btn.rect);
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let gear_svg = egui::Image::from_bytes(
+                                            "bytes://gear.svg",
+                                            include_bytes!("../assets/gear.svg"),
+                                        )
+                                        .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                        .tint(palette.text_primary);
+                                        let gear_btn = ui
+                                            .add(egui::Button::image(gear_svg).frame(false))
+                                            .on_hover_text("Close Preferences")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if gear_btn.clicked() {
+                                            toggle_prefs = true;
+                                        }
+                                        right_icons_left_x = gear_btn.rect.left();
+                                    },
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Blip")
+                                        .strong()
+                                        .size(15.0)
+                                        .color(brand_color),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new("🔍")
+                                        .size(15.0)
+                                        .color(palette.text_muted),
+                                );
+                                ui.add_space(8.0);
+                                let search_width = (ui.available_width() - 48.0).max(80.0);
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut self.query)
+                                        .id(search_id)
+                                        .frame(false)
+                                        .font(egui::FontId::proportional(17.0))
+                                        .text_color(palette.text_primary)
+                                        .hint_text("Search history or /pair, /peers…")
+                                        .desired_width(search_width),
+                                );
+                                text_edit_rect = response.rect;
+                                if response.changed() {
+                                    self.picker.refilter(&self.query);
+                                }
+                                if !self.recording_hotkey
+                                    && (!response.has_focus() || has_text_input)
+                                {
+                                    ui.memory_mut(|m| m.request_focus(search_id));
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let gear_svg = egui::Image::from_bytes(
+                                            "bytes://gear.svg",
+                                            include_bytes!("../assets/gear.svg"),
+                                        )
+                                        .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                        .tint(palette.text_muted);
+                                        let gear_btn = ui
+                                            .add(egui::Button::image(gear_svg).frame(false))
+                                            .on_hover_text("Preferences")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if gear_btn.clicked() {
+                                            toggle_prefs = true;
+                                        }
+
+                                        ui.add_space(8.0);
+
+                                        let trash_svg = egui::Image::from_bytes(
+                                            "bytes://trash.svg",
+                                            include_bytes!("../assets/trash.svg"),
+                                        )
+                                        .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                        .tint(palette.text_muted);
+                                        let trash_btn = ui
+                                            .add(egui::Button::image(trash_svg).frame(false))
+                                            .on_hover_text("Clear clipboard & history")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if trash_btn.clicked() {
+                                            clear_clicked = true;
+                                        }
+                                        right_icons_left_x = trash_btn.rect.left();
+                                    },
+                                );
+                            }
+                        });
+                    });
+
+                if clear_clicked {
+                    self.clear_clipboard_and_history();
                 }
-                .show(ui, |ui| {
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut self.query)
-                            .id(search_id)
-                            .frame(false)
-                            .text_color(palette.text_primary)
-                            .hint_text("Search history or /pair, /peers…")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if response.changed() {
-                        self.picker.refilter(&self.query);
+                if toggle_prefs {
+                    self.set_preferences_open(ctx, !self.show_preferences);
+                }
+
+                let header_rect = header_frame_resp.response.rect;
+                let drag_right_edge = right_icons_left_x.min(header_rect.right());
+                let drag_strips = [
+                    egui::Rect::from_min_max(
+                        header_rect.min,
+                        egui::pos2(text_edit_rect.left(), header_rect.bottom()),
+                    ),
+                    egui::Rect::from_min_max(
+                        egui::pos2(text_edit_rect.left(), header_rect.top()),
+                        egui::pos2(drag_right_edge, text_edit_rect.top()),
+                    ),
+                    egui::Rect::from_min_max(
+                        egui::pos2(text_edit_rect.left(), text_edit_rect.bottom()),
+                        egui::pos2(drag_right_edge, header_rect.bottom()),
+                    ),
+                ];
+                let drag_base_id = ui.id().with("header_drag");
+                for (idx, strip) in drag_strips.into_iter().enumerate() {
+                    if strip.is_positive() {
+                        let header_response =
+                            ui.interact(strip, drag_base_id.with(idx), egui::Sense::drag());
+                        if header_response.dragged() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            break;
+                        }
                     }
-                    if !response.has_focus() || has_text_input {
-                        ui.memory_mut(|m| m.request_focus(search_id));
-                    }
-                });
+                }
+
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.cursor().min.y,
+                    egui::Stroke::new(1.0_f32, sep_color),
+                );
+                ui.add_space(4.0);
 
                 if let Some(ref banner) = self.status_banner {
-                    ui.add_space(6.0);
                     egui::Frame {
                         fill: glass_row_fill(dark_mode, true, false),
                         stroke: egui::Stroke::new(1.0_f32, palette.pill_stroke),
@@ -399,113 +731,907 @@ impl BlipApp {
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(banner)
-                                .small()
+                                .size(12.0)
                                 .color(palette.text_primary),
                         );
                     });
+                    ui.add_space(4.0);
                 }
 
-                ui.add_space(6.0);
-                let now_ms = now_epoch_ms();
                 let selected_idx = self.picker.selected_index();
-                let list_height = (ui.available_height() - FOOTER_HEIGHT - 4.0).max(40.0);
+                let footer_reserve = if self.config.show_sync_footer && !self.show_preferences {
+                    FOOTER_HEIGHT + 8.0
+                } else {
+                    4.0
+                };
+                let list_height = (ui.available_height() - footer_reserve).max(40.0);
+                let mut clicked_payload: Option<String> = None;
 
-                egui::ScrollArea::vertical()
-                    .max_height(list_height)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (row_idx, entry) in self.picker.filtered_entries() {
-                            let is_selected = row_idx == selected_idx;
-                            let preview = single_line_preview(&entry.content, 72);
-                            let age = format_relative_age(now_ms, entry.copied_at_ms);
-                            let is_remote = entry.origin == "remote";
-
-                            let row_rect = egui::Rect::from_min_size(
-                                ui.cursor().min,
-                                egui::vec2(ui.available_width(), 28.0),
+                if self.show_preferences {
+                    self.render_preferences_body(ui, list_height, dark_mode, &palette);
+                } else if self.picker.filtered_entries().next().is_none() {
+                    let empty_color = if dark_mode {
+                        egui::Color32::from_white_alpha(80)
+                    } else {
+                        egui::Color32::from_black_alpha(80)
+                    };
+                    ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                egui::RichText::new("Clipboard is empty")
+                                    .size(14.0)
+                                    .color(empty_color),
                             );
-                            let hovered = ui.rect_contains_pointer(row_rect);
-                            let fill = glass_row_fill(dark_mode, is_selected, hovered);
-                            let row_stroke = if is_selected {
-                                egui::Stroke::new(1.0_f32, palette.pill_stroke)
-                            } else {
-                                egui::Stroke::NONE
-                            };
+                        });
+                    });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(list_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (row_idx, entry) in self.picker.filtered_entries() {
+                                let is_selected = row_idx == selected_idx;
+                                let preview = single_line_preview(&entry.content, 96);
+                                let is_remote = entry.origin == "remote";
 
-                            let resp = egui::Frame {
-                                fill,
-                                stroke: row_stroke,
-                                rounding: egui::Rounding::same(ROW_CORNER_RADIUS),
-                                inner_margin: egui::Margin::symmetric(8.0, 5.0),
-                                ..Default::default()
-                            }
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new(&age)
-                                                    .small()
-                                                    .color(palette.text_muted),
-                                            );
-                                            if is_remote {
-                                                egui::Frame {
-                                                    fill: palette.pill_bg,
-                                                    stroke: egui::Stroke::new(
-                                                        1.0_f32,
-                                                        palette.pill_stroke,
-                                                    ),
-                                                    rounding: egui::Rounding::same(4.0),
-                                                    inner_margin: egui::Margin::symmetric(5.0, 1.0),
-                                                    ..Default::default()
-                                                }
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new("LAN")
-                                                            .small()
-                                                            .color(palette.text_primary),
-                                                    );
-                                                });
-                                            }
-                                            ui.with_layout(
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(&preview)
-                                                                .color(palette.text_primary),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                },
-                                            );
-                                        },
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 28.0),
+                                    egui::Sense::click(),
+                                );
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                                if is_selected {
+                                    let highlight = if dark_mode {
+                                        egui::Color32::from_white_alpha(30)
+                                    } else {
+                                        egui::Color32::from_black_alpha(28)
+                                    };
+                                    ui.painter().rect_filled(
+                                        rect.shrink2(egui::vec2(2.0, 0.0)),
+                                        egui::Rounding::same(ROW_CORNER_RADIUS),
+                                        highlight,
                                     );
-                                });
-                            })
-                            .response;
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect.shrink2(egui::vec2(2.0, 0.0)),
+                                        egui::Rounding::same(ROW_CORNER_RADIUS),
+                                        glass_row_fill(dark_mode, false, true),
+                                    );
+                                }
 
-                            if is_selected {
-                                resp.scroll_to_me(Some(egui::Align::Center));
+                                let mut right_cursor_x = rect.right() - 8.0;
+                                if self.config.show_quick_paste_numbers && row_idx < 9 {
+                                    #[cfg(target_os = "macos")]
+                                    let shortcut = format!("⌘ {}", row_idx + 1);
+                                    #[cfg(not(target_os = "macos"))]
+                                    let shortcut = format!("Ctrl {}", row_idx + 1);
+
+                                    let shortcut_galley = ui.painter().layout_no_wrap(
+                                        shortcut,
+                                        egui::FontId::proportional(12.0),
+                                        hint_color,
+                                    );
+                                    let pos = egui::pos2(
+                                        right_cursor_x - shortcut_galley.size().x,
+                                        rect.center().y - shortcut_galley.size().y * 0.5,
+                                    );
+                                    right_cursor_x = pos.x - 8.0;
+                                    ui.painter().galley(pos, shortcut_galley, hint_color);
+                                }
+
+                                if is_remote {
+                                    let lan_galley = ui.painter().layout_no_wrap(
+                                        "LAN".to_owned(),
+                                        egui::FontId::proportional(10.0),
+                                        hint_color,
+                                    );
+                                    let pos = egui::pos2(
+                                        right_cursor_x - lan_galley.size().x,
+                                        rect.center().y - lan_galley.size().y * 0.5,
+                                    );
+                                    right_cursor_x = pos.x - 8.0;
+                                    ui.painter().galley(pos, lan_galley, hint_color);
+                                }
+
+                                let left_x = rect.left() + 8.0;
+                                let max_text_width = (right_cursor_x - left_x).max(20.0);
+                                let mut job = egui::text::LayoutJob::single_section(
+                                    preview,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(14.0),
+                                        color: palette.text_primary,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.wrap = egui::epaint::text::TextWrapping {
+                                    max_width: max_text_width,
+                                    max_rows: 1,
+                                    break_anywhere: true,
+                                    overflow_character: Some('…'),
+                                };
+                                let text_galley = ui.painter().layout_job(job);
+                                let text_pos = egui::pos2(
+                                    left_x,
+                                    rect.center().y - text_galley.size().y * 0.5,
+                                );
+                                ui.painter()
+                                    .galley(text_pos, text_galley, palette.text_primary);
+
+                                if resp.clicked() {
+                                    clicked_payload = Some(entry.content.clone());
+                                }
+                                if is_selected {
+                                    resp.scroll_to_me(Some(egui::Align::Center));
+                                }
                             }
-                        }
+                        });
+                }
+
+                if let Some(payload) = clicked_payload {
+                    self.paste_or_copy_payload(snap.generation, payload);
+                    return;
+                }
+
+                if self.config.show_sync_footer && !self.show_preferences {
+                    let active_peers = self.active_peer_count();
+                    let mut pair_clicked = false;
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        ui.add_space(4.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 20.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add_space(8.0);
+                                let status_text = if active_peers == 1 {
+                                    "🟢 1 Peer".to_owned()
+                                } else if active_peers > 1 {
+                                    format!("🟢 {active_peers} Peers")
+                                } else {
+                                    "⚪ Local Only".to_owned()
+                                };
+                                ui.label(
+                                    egui::RichText::new(status_text)
+                                        .size(11.5)
+                                        .color(hint_color),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_space(8.0);
+                                        let pair_id = ui.id().with("pair_device_btn");
+                                        let hovered = ui.ctx().memory(|m| {
+                                            m.data.get_temp::<bool>(pair_id).unwrap_or(false)
+                                        });
+                                        let pair_color = if hovered {
+                                            palette.text_primary
+                                        } else {
+                                            hint_color
+                                        };
+                                        let pair_text = egui::RichText::new("Pair Device")
+                                            .size(11.5)
+                                            .color(pair_color);
+                                        let pair_btn = ui
+                                            .add(
+                                                egui::Label::new(pair_text)
+                                                    .selectable(false)
+                                                    .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        let is_hovered = pair_btn.hovered();
+                                        ui.ctx().memory_mut(|m| {
+                                            m.data.insert_temp(pair_id, is_hovered)
+                                        });
+                                        if pair_btn.clicked() {
+                                            pair_clicked = true;
+                                        }
+                                    },
+                                );
+                            },
+                        );
+
+                        ui.add_space(4.0);
+                        ui.painter().hline(
+                            ui.max_rect().x_range(),
+                            ui.cursor().min.y,
+                            egui::Stroke::new(1.0_f32, sep_color),
+                        );
+                    });
+                    if pair_clicked {
+                        self.trigger_pair_device_prompt(ctx, search_id);
+                    }
+                }
+            });
+    }
+
+    fn render_preferences_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        body_height: f32,
+        dark_mode: bool,
+        palette: &GlassPalette,
+    ) {
+        let active_pill = if dark_mode {
+            egui::Color32::from_white_alpha(28)
+        } else {
+            egui::Color32::from_black_alpha(24)
+        };
+        let hover_pill = if dark_mode {
+            egui::Color32::from_white_alpha(14)
+        } else {
+            egui::Color32::from_black_alpha(12)
+        };
+        let capsule_bg = if dark_mode {
+            egui::Color32::from_white_alpha(16)
+        } else {
+            egui::Color32::from_black_alpha(14)
+        };
+
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), body_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::Frame::none()
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .show(ui, |ui| {
+                        let tabs: [(PreferencesTab, &str, &str, &[u8]); 5] = [
+                            (
+                                PreferencesTab::General,
+                                "General",
+                                "bytes://tab_gear.svg",
+                                include_bytes!("../assets/gear.svg"),
+                            ),
+                            (
+                                PreferencesTab::Storage,
+                                "Storage",
+                                "bytes://tab_db.svg",
+                                include_bytes!("../assets/database.svg"),
+                            ),
+                            (
+                                PreferencesTab::Appearance,
+                                "Appearance",
+                                "bytes://tab_sliders.svg",
+                                include_bytes!("../assets/sliders.svg"),
+                            ),
+                            (
+                                PreferencesTab::Ignore,
+                                "Ignore",
+                                "bytes://tab_ban.svg",
+                                include_bytes!("../assets/ban.svg"),
+                            ),
+                            (
+                                PreferencesTab::LanSync,
+                                "LAN Sync",
+                                "bytes://tab_wifi.svg",
+                                include_bytes!("../assets/wifi.svg"),
+                            ),
+                        ];
+
+                        ui.columns(5, |cols| {
+                            for (idx, (tab, label, uri, bytes)) in tabs.into_iter().enumerate() {
+                                let col_ui = &mut cols[idx];
+                                let selected = self.prefs_tab == tab;
+                                let (rect, resp) = col_ui.allocate_exact_size(
+                                    egui::vec2(col_ui.available_width(), 48.0),
+                                    egui::Sense::click(),
+                                );
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if selected {
+                                    col_ui.painter().rect_filled(
+                                        rect.shrink2(egui::vec2(2.0, 0.0)),
+                                        egui::Rounding::same(6.0),
+                                        active_pill,
+                                    );
+                                } else if resp.hovered() {
+                                    col_ui.painter().rect_filled(
+                                        rect.shrink2(egui::vec2(2.0, 0.0)),
+                                        egui::Rounding::same(6.0),
+                                        hover_pill,
+                                    );
+                                }
+                                let tint = if selected {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                };
+                                col_ui.allocate_new_ui(
+                                    egui::UiBuilder::new().max_rect(rect),
+                                    |ui| {
+                                        ui.vertical_centered(|ui| {
+                                            ui.add_space(6.0);
+                                            ui.add(
+                                                egui::Image::from_bytes(uri, bytes)
+                                                    .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                                    .tint(tint),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(label)
+                                                        .size(11.0)
+                                                        .color(tint),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        });
+                                    },
+                                );
+                                if resp.clicked() {
+                                    self.prefs_tab = tab;
+                                    self.recording_hotkey = false;
+                                }
+                            }
+                        });
                     });
 
-                ui.add_space(4.0);
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.cursor().min.y,
+                    egui::Stroke::new(1.0_f32, palette.pill_stroke),
+                );
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                            .show(ui, |ui| match self.prefs_tab {
+                                PreferencesTab::General => {
+                                    self.render_general_tab(ui, capsule_bg, active_pill, palette);
+                                }
+                                PreferencesTab::Storage => {
+                                    self.render_storage_tab(ui, active_pill, palette);
+                                }
+                                PreferencesTab::Appearance => {
+                                    self.render_appearance_tab(ui, palette);
+                                }
+                                PreferencesTab::Ignore => {
+                                    self.render_ignore_tab(ui, capsule_bg, palette);
+                                }
+                                PreferencesTab::LanSync => {
+                                    self.render_lan_sync_tab(ui, capsule_bg, palette);
+                                }
+                            });
+                    });
+            },
+        );
+    }
+
+    fn render_grid_label(ui: &mut egui::Ui, text: &str, palette: &GlassPalette) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_min_width(105.0);
+            ui.label(
+                egui::RichText::new(text)
+                    .size(12.5)
+                    .color(palette.text_muted),
+            );
+        });
+    }
+
+    fn render_general_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        capsule_bg: egui::Color32,
+        active_pill: egui::Color32,
+        palette: &GlassPalette,
+    ) {
+        egui::Grid::new("settings_form_grid")
+            .num_columns(2)
+            .spacing([14.0, 12.0])
+            .show(ui, |ui| {
+                Self::render_grid_label(ui, "Startup:", palette);
+                let mut launch_login = self.config.launch_at_login;
+                if ui
+                    .checkbox(&mut launch_login, "Launch at login")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .changed()
+                {
+                    self.config.launch_at_login = launch_login;
+                    let _ = self.store.save_bool_config("launch_at_login", launch_login);
+                    if let Err(err) = (self.auto_launch_setter)(launch_login) {
+                        self.status_banner = Some(format!("Auto-launch error: {err}"));
+                    }
+                }
+                ui.end_row();
+
+                Self::render_grid_label(ui, "Open Blip:", palette);
+                ui.horizontal(|ui| {
+                    let displayed = self.recorded_hotkey_draft.unwrap_or(self.current_hotkey);
+                    let capsule_text = if self.recording_hotkey {
+                        "Press shortcut…".to_owned()
+                    } else {
+                        format_hotkey_display(displayed)
+                    };
+                    egui::Frame {
+                        fill: capsule_bg,
+                        stroke: egui::Stroke::new(1.0_f32, palette.pill_stroke),
+                        rounding: egui::Rounding::same(10.0),
+                        inner_margin: egui::Margin::symmetric(8.0, 3.0),
+                        ..Default::default()
+                    }
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(capsule_text)
+                                    .size(12.0)
+                                    .color(palette.text_primary),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                    if ui
+                        .small_button(if self.recording_hotkey {
+                            "Listening…"
+                        } else {
+                            "Record"
+                        })
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.recording_hotkey = !self.recording_hotkey;
+                    }
+                    if let Some(draft) = self.recorded_hotkey_draft {
+                        if ui
+                            .small_button("Save")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.apply_new_hotkey(draft);
+                        }
+                    }
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Reset shortcut to default")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.apply_new_hotkey(default_hotkey());
+                    }
+                });
+                ui.end_row();
+
+                Self::render_grid_label(ui, "Delete Item:", palette);
+                ui.horizontal(|ui| {
                     #[cfg(target_os = "macos")]
-                    let legend = "↑↓ select  ·  ↵ paste  ·  ⌘⌫ delete  ·  esc close";
+                    let del_label = "⌘ Delete";
                     #[cfg(not(target_os = "macos"))]
-                    let legend = "↑↓ select  ·  ↵ paste  ·  Ctrl+Del delete  ·  esc close";
+                    let del_label = "Ctrl+Del";
+                    egui::Frame {
+                        fill: capsule_bg,
+                        stroke: egui::Stroke::new(1.0_f32, palette.pill_stroke),
+                        rounding: egui::Rounding::same(10.0),
+                        inner_margin: egui::Margin::symmetric(8.0, 3.0),
+                        ..Default::default()
+                    }
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(del_label)
+                                    .size(12.0)
+                                    .color(palette.text_primary),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                });
+                ui.end_row();
+
+                Self::render_grid_label(ui, "Search Mode:", palette);
+                ui.horizontal(|ui| {
+                    for (mode, label) in [
+                        (SearchMode::Fuzzy, "Fuzzy"),
+                        (SearchMode::Exact, "Exact"),
+                        (SearchMode::StartsWith, "Starts with"),
+                    ] {
+                        let selected = self.config.search_mode == mode;
+                        let btn = egui::Button::new(egui::RichText::new(label).size(12.0).color(
+                            if selected {
+                                palette.text_primary
+                            } else {
+                                palette.text_muted
+                            },
+                        ))
+                        .fill(if selected {
+                            active_pill
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .rounding(egui::Rounding::same(5.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.config.search_mode = mode;
+                            let _ = self.store.save_search_mode(mode);
+                            self.picker.set_search_mode(mode);
+                            self.picker.refilter(&self.query);
+                        }
+                    }
+                });
+                ui.end_row();
+
+                Self::render_grid_label(ui, "Behavior:", palette);
+                ui.vertical(|ui| {
+                    let mut paste_auto = self.config.paste_automatically;
+                    if ui
+                        .checkbox(&mut paste_auto, "Paste automatically on Enter")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .changed()
+                    {
+                        self.config.paste_automatically = paste_auto;
+                        let _ = self
+                            .store
+                            .save_bool_config("paste_automatically", paste_auto);
+                    }
+                    let mut show_nums = self.config.show_quick_paste_numbers;
+                    if ui
+                        .checkbox(&mut show_nums, "Show quick-paste numbers (⌘1 - ⌘9)")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .changed()
+                    {
+                        self.config.show_quick_paste_numbers = show_nums;
+                        let _ = self
+                            .store
+                            .save_bool_config("show_quick_paste_numbers", show_nums);
+                    }
+                });
+                ui.end_row();
+            });
+    }
+
+    fn render_storage_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        active_pill: egui::Color32,
+        palette: &GlassPalette,
+    ) {
+        egui::Grid::new("settings_storage_grid")
+            .num_columns(2)
+            .spacing([14.0, 12.0])
+            .show(ui, |ui| {
+                Self::render_grid_label(ui, "History Limit:", palette);
+                ui.horizontal(|ui| {
+                    for limit in [50_usize, 100, 200, 500] {
+                        let selected = self.config.history_limit == limit;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(limit.to_string())
+                                .size(12.0)
+                                .color(if selected {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                }),
+                        )
+                        .fill(if selected {
+                            active_pill
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .rounding(egui::Rounding::same(5.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.config.history_limit = limit;
+                            if self.store.save_history_limit(limit).is_ok() {
+                                self.picker.set_history_limit(limit);
+                                let _ = self.picker.load_from_store(&self.store, &self.query);
+                                self.cached_db_count = self.store.count().unwrap_or(0);
+                            }
+                        }
+                    }
+                });
+                ui.end_row();
+
+                Self::render_grid_label(ui, "Database:", palette);
+                ui.label(
+                    egui::RichText::new(format!("{} stored items", self.cached_db_count))
+                        .size(13.0)
+                        .color(palette.text_primary),
+                );
+                ui.end_row();
+
+                Self::render_grid_label(ui, "Reset:", palette);
+                if ui
+                    .button("Clear All History")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.clear_clipboard_and_history();
+                    self.cached_db_count = self.store.count().unwrap_or(0);
+                }
+                ui.end_row();
+            });
+    }
+
+    fn render_appearance_tab(&mut self, ui: &mut egui::Ui, palette: &GlassPalette) {
+        egui::Grid::new("settings_appearance_grid")
+            .num_columns(2)
+            .spacing([14.0, 12.0])
+            .show(ui, |ui| {
+                Self::render_grid_label(ui, "Menu Bar:", palette);
+                let mut show_menu = self.config.show_menu_bar_icon;
+                if ui
+                    .checkbox(&mut show_menu, "Show menu bar icon (macOS)")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .changed()
+                {
+                    self.config.show_menu_bar_icon = show_menu;
+                    let _ = self.store.save_bool_config("show_menu_bar_icon", show_menu);
+                    self.platform.set_status_item_visible(show_menu);
+                }
+                ui.end_row();
+
+                Self::render_grid_label(ui, "Footer:", palette);
+                let mut show_footer = self.config.show_sync_footer;
+                if ui
+                    .checkbox(&mut show_footer, "Show bottom sync footer")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .changed()
+                {
+                    self.config.show_sync_footer = show_footer;
+                    let _ = self.store.save_bool_config("show_sync_footer", show_footer);
+                }
+                ui.end_row();
+            });
+    }
+
+    fn render_ignore_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        capsule_bg: egui::Color32,
+        palette: &GlassPalette,
+    ) {
+        ui.label(
+            egui::RichText::new(
+                "Password managers (ConcealedType, TransientType, 1Password, and Windows ExcludeClipboardContentFromMonitorProcessing) are always blocked automatically.",
+            )
+            .size(12.0)
+            .color(palette.text_muted),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.ignore_input)
+                    .hint_text("Keyword or app bundle ID…")
+                    .desired_width(260.0),
+            );
+            ui.add_space(6.0);
+            if ui
+                .button("Add")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                let candidate = self.ignore_input.trim().to_owned();
+                if !candidate.is_empty()
+                    && !self
+                        .config
+                        .ignored_keywords
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(&candidate))
+                {
+                    self.config.ignored_keywords.push(candidate);
+                    let _ = self
+                        .store
+                        .save_ignored_keywords(&self.config.ignored_keywords);
+                    if let Some(ref watcher) = self.watcher {
+                        watcher.set_ignored_keywords(self.config.ignored_keywords.clone());
+                    }
+                }
+                self.ignore_input.clear();
+            }
+        });
+        ui.add_space(8.0);
+        let mut remove_idx = None;
+        for (idx, kw) in self.config.ignored_keywords.iter().enumerate() {
+            egui::Frame {
+                fill: capsule_bg,
+                rounding: egui::Rounding::same(5.0),
+                inner_margin: egui::Margin::symmetric(8.0, 4.0),
+                ..Default::default()
+            }
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(legend)
-                            .small()
-                            .color(palette.text_muted),
+                        egui::RichText::new(kw)
+                            .size(12.5)
+                            .color(palette.text_primary),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Remove")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    });
                 });
             });
+            ui.add_space(4.0);
+        }
+        if let Some(idx) = remove_idx {
+            self.config.ignored_keywords.remove(idx);
+            let _ = self
+                .store
+                .save_ignored_keywords(&self.config.ignored_keywords);
+            if let Some(ref watcher) = self.watcher {
+                watcher.set_ignored_keywords(self.config.ignored_keywords.clone());
+            }
+        }
+    }
+
+    fn render_lan_sync_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        capsule_bg: egui::Color32,
+        palette: &GlassPalette,
+    ) {
+        let local_id = self
+            .sync_handle
+            .as_ref()
+            .map_or("unavailable", SyncHandle::local_peer_id);
+        ui.label(
+            egui::RichText::new(format!(
+                "Local Peer ID: {local_id}  ·  Active Peers: {}",
+                self.active_peer_count()
+            ))
+            .size(12.5)
+            .color(palette.text_primary),
+        );
+        ui.add_space(8.0);
+        if ui
+            .button("Generate Pairing PIN")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.handle_slash_command(SlashCommand::OpenPairingWindow);
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.pair_target_input)
+                    .hint_text("Target IP / host")
+                    .desired_width(160.0),
+            );
+            ui.add_space(6.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.pair_pin_input)
+                    .hint_text("6-digit PIN")
+                    .desired_width(100.0),
+            );
+            ui.add_space(6.0);
+            if ui
+                .button("Connect")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                let target = self.pair_target_input.trim().to_owned();
+                let pin = self.pair_pin_input.trim().to_owned();
+                if !target.is_empty() && !pin.is_empty() {
+                    self.handle_slash_command(SlashCommand::PairWithPeer { target, pin });
+                    self.pair_pin_input.clear();
+                }
+            }
+        });
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new("Paired Devices")
+                .strong()
+                .size(12.5)
+                .color(palette.text_muted),
+        );
+        ui.add_space(4.0);
+        if self.cached_trusted_peers.is_empty() {
+            ui.label(
+                egui::RichText::new("No paired devices yet.")
+                    .size(12.0)
+                    .color(palette.text_muted),
+            );
+        } else {
+            let mut remove_peer_id = None;
+            for peer in &self.cached_trusted_peers {
+                egui::Frame {
+                    fill: capsule_bg,
+                    rounding: egui::Rounding::same(5.0),
+                    inner_margin: egui::Margin::symmetric(8.0, 4.0),
+                    ..Default::default()
+                }
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} ({})",
+                                peer.display_name, peer.peer_id
+                            ))
+                            .size(12.0)
+                            .color(palette.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Remove")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                remove_peer_id = Some(peer.peer_id.clone());
+                            }
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            if let Some(peer_id) = remove_peer_id {
+                let _ = self.store.remove_trusted_peer(&peer_id);
+                self.refresh_trusted_peers();
+            }
+        }
+    }
+
+    fn apply_new_hotkey(&mut self, new_hotkey: HotKey) {
+        if let Some(ref mut rebinder) = self.hotkey_rebinder {
+            if let Err(err) = rebinder.rebind(new_hotkey) {
+                self.status_banner = Some(format!("Hotkey update failed: {err}"));
+                return;
+            }
+        }
+        let encoded = serialize_hotkey(new_hotkey);
+        if let Err(err) = self.store.set_config(CONFIG_KEY_GLOBAL_HOTKEY, &encoded) {
+            self.status_banner = Some(format!("Failed to save hotkey: {err}"));
+            return;
+        }
+        self.current_hotkey = new_hotkey;
+        self.recorded_hotkey_draft = None;
+        self.recording_hotkey = false;
+        self.status_banner = Some(format!(
+            "Shortcut set to {}",
+            format_hotkey_display(new_hotkey)
+        ));
+    }
+
+    fn clear_clipboard_and_history(&mut self) {
+        if let Err(err) = self.store.clear_all() {
+            self.status_banner = Some(format!("Failed to clear history: {err}"));
+            return;
+        }
+        if let Err(err) = (self.clipboard_clearer)() {
+            self.status_banner = Some(format!("Cleared history; OS clipboard error: {err}"));
+        } else {
+            self.status_banner = None;
+        }
+        self.picker.clear();
+        self.query.clear();
+    }
+
+    fn refresh_trusted_peers(&mut self) {
+        let peers = self.store.list_trusted_peers().unwrap_or_default();
+        self.trusted_peer_ids = peers.iter().map(|p| p.peer_id.clone()).collect();
+        self.cached_trusted_peers = peers;
+    }
+
+    fn active_peer_count(&self) -> usize {
+        let Some(ref sync) = self.sync_handle else {
+            return 0;
+        };
+        sync.discovered_peers()
+            .into_iter()
+            .filter(|peer| self.trusted_peer_ids.contains(&peer.peer_id))
+            .count()
+    }
+
+    fn trigger_pair_device_prompt(&mut self, ctx: &egui::Context, search_id: egui::Id) {
+        self.query = "/pair ".to_owned();
+        self.picker.refilter(&self.query);
+        self.handle_slash_command(SlashCommand::OpenPairingWindow);
+        ctx.memory_mut(|m| m.request_focus(search_id));
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, search_id) {
+            let ccursor = egui::text::CCursor::new(self.query.chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
+            state.store(ctx, search_id);
+        }
     }
 
     fn handle_slash_command(&mut self, cmd: SlashCommand) {
@@ -919,5 +2045,95 @@ mod tests {
         assert_eq!(format_relative_age(10_000, 20_000), "now");
         assert_eq!(format_relative_age(130_000, 10_000), "2m");
         assert_eq!(format_relative_age(7_210_000, 10_000), "2h");
+    }
+
+    #[test]
+    fn pair_device_prompt_updates_query_focus_and_banner() {
+        let visibility = Arc::new(VisibilityState::new());
+        let sink = Arc::new(RecordingSink::default());
+        let platform = Arc::new(RecordingPlatformWindow::default());
+        let store = ClipboardStore::open_in_memory().unwrap();
+        let suppression = Arc::new(SuppressionRegistry::new());
+        let mut app = BlipApp::new(visibility.clone(), sink, platform, store, suppression, None);
+        assert_eq!(app.active_peer_count(), 0);
+
+        assert!(visibility.toggle());
+        let ctx = egui::Context::default();
+        let search_id = egui::Id::new(SEARCH_INPUT_ID);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.step_ui(ctx);
+            app.trigger_pair_device_prompt(ctx, search_id);
+        });
+
+        assert_eq!(app.query, "/pair ");
+        assert_eq!(app.status_banner.as_deref(), Some("LAN sync unavailable"));
+        assert!(ctx.memory(|m| m.has_focus(search_id)));
+    }
+
+    #[test]
+    fn clear_clipboard_and_rebind_hotkey_update_store_picker_and_rebinder() {
+        struct MockRebinder {
+            current: HotKey,
+            rebound: Arc<Mutex<Vec<HotKey>>>,
+        }
+        impl HotkeyRebinder for MockRebinder {
+            fn current_hotkey(&self) -> HotKey {
+                self.current
+            }
+            fn rebind(&mut self, new_hotkey: HotKey) -> Result<(), String> {
+                self.current = new_hotkey;
+                self.rebound
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(new_hotkey);
+                Ok(())
+            }
+        }
+
+        let visibility = Arc::new(VisibilityState::new());
+        let sink = Arc::new(RecordingSink::default());
+        let platform = Arc::new(RecordingPlatformWindow::default());
+        let store = ClipboardStore::open_in_memory().unwrap();
+        store
+            .insert_entry("secret", 10, EntryOrigin::Local)
+            .unwrap();
+        let suppression = Arc::new(SuppressionRegistry::new());
+        let cleared_os = Arc::new(AtomicBool::new(false));
+        let cleared_flag = Arc::clone(&cleared_os);
+        let rebound_log = Arc::new(Mutex::new(Vec::new()));
+
+        let mut app = BlipApp::new(visibility.clone(), sink, platform, store, suppression, None)
+            .with_clipboard_clearer(Box::new(move || {
+                cleared_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }))
+            .with_hotkey_rebinder(Box::new(MockRebinder {
+                current: default_hotkey(),
+                rebound: Arc::clone(&rebound_log),
+            }));
+
+        app.picker.load_from_store(&app.store, "").unwrap();
+        assert_eq!(app.picker.filtered_entries().count(), 1);
+
+        app.clear_clipboard_and_history();
+        assert!(cleared_os.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(app.store.count().unwrap(), 0);
+        assert_eq!(app.picker.filtered_entries().count(), 0);
+        assert_eq!(app.status_banner, None);
+
+        let new_hk = crate::hotkey::parse_hotkey("Alt+Shift+KeyB").unwrap();
+        app.apply_new_hotkey(new_hk);
+        assert_eq!(app.current_hotkey, new_hk);
+        assert_eq!(
+            *rebound_log.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![new_hk]
+        );
+        assert_eq!(
+            app.store
+                .get_config(CONFIG_KEY_GLOBAL_HOTKEY)
+                .unwrap()
+                .as_deref(),
+            Some(serialize_hotkey(new_hk).as_str())
+        );
     }
 }

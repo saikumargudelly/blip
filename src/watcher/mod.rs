@@ -93,6 +93,7 @@ pub type OnClipboardChange = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct ClipboardIngestor {
     store: ClipboardStore,
     suppression: Arc<SuppressionRegistry>,
+    ignored_keywords: Arc<RwLock<Vec<String>>>,
     on_change: Option<OnClipboardChange>,
 }
 
@@ -105,8 +106,29 @@ impl ClipboardIngestor {
         Self {
             store,
             suppression,
+            ignored_keywords: Arc::default(),
             on_change,
         }
+    }
+
+    pub fn with_ignored_keywords(mut self, keywords: Arc<RwLock<Vec<String>>>) -> Self {
+        self.ignored_keywords = keywords;
+        self
+    }
+
+    fn matches_ignored_keyword(&self, text: &str) -> bool {
+        let guard = self
+            .ignored_keywords
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return false;
+        }
+        let lower = text.to_lowercase();
+        guard.iter().any(|kw| {
+            let trimmed = kw.trim();
+            !trimmed.is_empty() && lower.contains(&trimmed.to_lowercase())
+        })
     }
 
     /// Processes a newly observed plaintext clipboard item, returning `Ok(true)` if persisted.
@@ -114,7 +136,7 @@ impl ClipboardIngestor {
         if text.is_empty() || text.len() > MAX_ENTRY_BYTES {
             return Ok(false);
         }
-        if self.suppression.is_suppressed(text) {
+        if self.suppression.is_suppressed(text) || self.matches_ignored_keyword(text) {
             return Ok(false);
         }
         let outcome = self
@@ -136,6 +158,7 @@ pub struct WatcherGuard {
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "windows")]
     thread_id: Arc<std::sync::atomic::AtomicU32>,
+    ignored_keywords: Arc<RwLock<Vec<String>>>,
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -146,20 +169,32 @@ impl WatcherGuard {
         on_change: Option<OnClipboardChange>,
     ) -> Result<Self, String> {
         let store = ClipboardStore::open(&db_path)?;
-        let ingestor = ClipboardIngestor::new(store, suppression, on_change);
+        let initial_ignored = store.load_app_config().ignored_keywords;
+        let ignored_keywords = Arc::new(RwLock::new(initial_ignored));
+        let ingestor = ClipboardIngestor::new(store, suppression, on_change)
+            .with_ignored_keywords(Arc::clone(&ignored_keywords));
         #[cfg(target_os = "macos")]
-        {
-            macos::start_watcher(ingestor)
-        }
+        let mut guard = macos::start_watcher(ingestor)?;
         #[cfg(target_os = "windows")]
-        {
-            windows::start_watcher(ingestor)
-        }
+        let mut guard = windows::start_watcher(ingestor)?;
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
+        let mut guard = {
             let _ = ingestor;
-            Ok(Self { join_handle: None })
-        }
+            Self {
+                ignored_keywords: Arc::default(),
+                join_handle: None,
+            }
+        };
+        guard.ignored_keywords = ignored_keywords;
+        Ok(guard)
+    }
+
+    /// Live-updates custom ignored keywords used by the background watcher thread.
+    pub fn set_ignored_keywords(&self, keywords: Vec<String>) {
+        *self
+            .ignored_keywords
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = keywords;
     }
 }
 
@@ -250,5 +285,12 @@ mod tests {
         assert!(ingestor.ingest_text("normal-user-copy").unwrap());
         assert_eq!(ingestor.store.count().unwrap(), 1);
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let ignored = Arc::new(RwLock::new(vec!["API_SECRET".to_owned()]));
+        let ingestor_with_ignore = ingestor.with_ignored_keywords(ignored);
+        assert!(!ingestor_with_ignore
+            .ingest_text("my api_secret value")
+            .unwrap());
+        assert_eq!(ingestor_with_ignore.store.count().unwrap(), 1);
     }
 }

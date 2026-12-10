@@ -1,17 +1,21 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use objc2::ffi::object_setClass;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
+use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSColor, NSEvent, NSPanel, NSScreen, NSStatusWindowLevel, NSView,
+    NSAutoresizingMaskOptions, NSColor, NSEvent, NSImage, NSPanel, NSScreen, NSStatusBar,
+    NSStatusItem, NSStatusWindowLevel, NSVariableStatusItemLength, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSSize};
+use objc2_foundation::{ns_string, MainThreadMarker, NSObject, NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::hotkey::{UiCommandSink, VisibilityState};
 
 use super::{clamp_origin_to_work_area, PlatformWindow, WorkArea};
 
@@ -44,17 +48,84 @@ declare_class!(
     }
 );
 
-/// macOS `NSPanel` handle wrapped for `PlatformWindow` dispatch (all AppKit calls are
-/// asserted on the main thread via `MainThreadMarker::new()`).
+struct StatusTargetIvars {
+    visibility: Arc<VisibilityState>,
+    sink: Arc<dyn UiCommandSink>,
+}
+
+declare_class!(
+    /// Objective-C action target wired to the macOS menu bar `NSStatusItem` button.
+    struct BlipStatusTarget;
+
+    unsafe impl ClassType for BlipStatusTarget {
+        type Super = NSObject;
+        type Mutability = mutability::MainThreadOnly;
+        const NAME: &'static str = "BlipStatusTarget";
+    }
+
+    impl DeclaredClass for BlipStatusTarget {
+        type Ivars = StatusTargetIvars;
+    }
+
+    unsafe impl BlipStatusTarget {
+        #[method(togglePanel:)]
+        fn toggle_panel(&self, _sender: Option<&AnyObject>) {
+            let next_visible = self.ivars().visibility.toggle();
+            self.ivars().sink.set_panel_visible(next_visible);
+        }
+    }
+);
+
+impl BlipStatusTarget {
+    fn new(
+        mtm: MainThreadMarker,
+        visibility: Arc<VisibilityState>,
+        sink: Arc<dyn UiCommandSink>,
+    ) -> Retained<Self> {
+        let this = mtm
+            .alloc::<Self>()
+            .set_ivars(StatusTargetIvars { visibility, sink });
+        // SAFETY: `NSObject::init` initializes the allocated `BlipStatusTarget`.
+        unsafe { msg_send_id![super(this), init] }
+    }
+}
+
+/// macOS `NSPanel` and `NSStatusItem` handle wrapped for `PlatformWindow` dispatch (all AppKit
+/// calls are asserted on the main thread via `MainThreadMarker::new()`).
 pub struct MacOsPlatformWindow {
     window_ptr: usize,
+    status_item_ptr: usize,
+    status_target_ptr: usize,
     mutated: AtomicBool,
+}
+
+impl Drop for MacOsPlatformWindow {
+    fn drop(&mut self) {
+        if MainThreadMarker::new().is_some() {
+            if self.status_item_ptr != 0 {
+                // SAFETY: Reclaims the retained `NSStatusItem` created on the main thread.
+                let _ = unsafe { Retained::from_raw(self.status_item_ptr as *mut NSStatusItem) };
+                self.status_item_ptr = 0;
+            }
+            if self.status_target_ptr != 0 {
+                // SAFETY: Reclaims the retained `BlipStatusTarget` created on the main thread.
+                let _ =
+                    unsafe { Retained::from_raw(self.status_target_ptr as *mut BlipStatusTarget) };
+                self.status_target_ptr = 0;
+            }
+        }
+    }
 }
 
 impl MacOsPlatformWindow {
     /// Extracts the underlying `NSWindow` from `cc.window_handle()`, mutates its Objective-C
-    /// class to `BlipPanel`, and configures non-activating floating Liquid Glass attributes.
-    pub fn install_from_creation_context(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
+    /// class to `BlipPanel`, configures non-activating floating Liquid Glass attributes,
+    /// and installs the macOS menu bar `NSStatusItem`.
+    pub fn install_from_creation_context(
+        cc: &eframe::CreationContext<'_>,
+        visibility: Arc<VisibilityState>,
+        sink: Arc<dyn UiCommandSink>,
+    ) -> Result<Self, String> {
         let mtm = MainThreadMarker::new().ok_or_else(|| {
             "MacOsPlatformWindow must be initialized on the main thread".to_owned()
         })?;
@@ -154,8 +225,30 @@ impl MacOsPlatformWindow {
             let _ = panel.makeFirstResponder(Some(ns_view));
         }
 
+        // SAFETY: Create and retain `NSStatusItem` + action target on the main thread.
+        let status_target = BlipStatusTarget::new(mtm, visibility, sink);
+        let status_bar = unsafe { NSStatusBar::systemStatusBar() };
+        let status_item = unsafe { status_bar.statusItemWithLength(NSVariableStatusItemLength) };
+        unsafe {
+            if let Some(button) = status_item.button(mtm) {
+                if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    ns_string!("paperclip"),
+                    None,
+                ) {
+                    image.setTemplate(true);
+                    button.setImage(Some(&image));
+                } else {
+                    button.setTitle(ns_string!("Blip"));
+                }
+                button.setTarget(Some(&status_target));
+                button.setAction(Some(sel!(togglePanel:)));
+            }
+        }
+
         Ok(Self {
             window_ptr: win_ptr as usize,
+            status_item_ptr: Retained::into_raw(status_item) as usize,
+            status_target_ptr: Retained::into_raw(status_target) as usize,
             mutated: AtomicBool::new(true),
         })
     }
@@ -229,6 +322,62 @@ impl PlatformWindow for MacOsPlatformWindow {
         unsafe {
             panel.orderFrontRegardless();
             panel.makeKeyWindow();
+        }
+    }
+
+    fn set_panel_size(&self, width: f32, height: f32) {
+        self.reclamp_to_screen(width, height);
+    }
+
+    fn reclamp_to_screen(&self, width: f32, height: f32) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(panel) = self.panel() else {
+            return;
+        };
+
+        let frame = panel.frame();
+        let left_x = frame.origin.x;
+        let top_y = frame.origin.y + frame.size.height;
+        let w = f64::from(width);
+        let h = f64::from(height);
+
+        let visible_frame = panel
+            .screen()
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .map(|s| s.visibleFrame());
+
+        if let Some(vf) = visible_frame {
+            let area = WorkArea {
+                min_x: vf.origin.x,
+                min_y: vf.origin.y,
+                max_x: vf.origin.x + vf.size.width,
+                max_y: vf.origin.y + vf.size.height,
+            };
+            let (ox, oy) = clamp_origin_to_work_area(left_x, top_y - h, w, h, area);
+            panel.setFrame_display(NSRect::new(NSPoint::new(ox, oy), NSSize::new(w, h)), true);
+        } else {
+            panel.setContentSize(NSSize::new(w, h));
+        }
+
+        // SAFETY: Re-syncs native shadow after programmatic resize between picker and preferences.
+        unsafe {
+            panel.invalidateShadow();
+        }
+    }
+
+    fn set_status_item_visible(&self, visible: bool) {
+        let Some(_mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        if self.status_item_ptr == 0 {
+            return;
+        }
+        // SAFETY: `status_item_ptr` is a retained `NSStatusItem` accessed on the main thread.
+        let status_item = unsafe { &*(self.status_item_ptr as *const NSStatusItem) };
+        unsafe {
+            status_item.setVisible(visible);
         }
     }
 

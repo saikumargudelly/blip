@@ -47,6 +47,16 @@ pub trait PlatformWindow: Send + Sync {
     /// Drops any recorded previous-foreground handle without activating it (e.g. on focus loss).
     fn clear_stored_foreground(&self) {}
 
+    /// Resizes the native panel immediately when switching between picker and preferences views.
+    fn set_panel_size(&self, _width: f32, _height: f32) {}
+
+    /// Resizes and re-clamps the panel inside the active screen's work area so expanding
+    /// near a screen edge shifts the window inward instead of overflowing off-screen.
+    fn reclamp_to_screen(&self, _width: f32, _height: f32) {}
+
+    /// Shows or hides the OS menu bar status item (macOS).
+    fn set_status_item_visible(&self, _visible: bool) {}
+
     /// Returns `true` when the OS compositor is providing a hardware-accelerated blur backdrop.
     fn has_native_backdrop(&self) -> bool {
         true
@@ -95,5 +105,26 @@ mod tests {
         };
         let (x3, y3) = clamp_origin_to_work_area(250.0, 150.0, 480.0, 360.0, tiny);
         assert_eq!((x3, y3), (100.0, 50.0));
+    }
+
+    #[test]
+    fn reclamp_keeps_expanded_panel_inside_right_screen_edge() {
+        let area = WorkArea {
+            min_x: 0.0,
+            min_y: 25.0,
+            max_x: 1440.0,
+            max_y: 900.0,
+        };
+        // 480x360 panel flush against the right edge at x = 960, top at y = 900 (origin.y = 540).
+        let left_x = 960.0;
+        let top_y = 900.0;
+        let new_w = 500.0;
+        let new_h = 420.0;
+        let (x, y) = clamp_origin_to_work_area(left_x, top_y - new_h, new_w, new_h, area);
+        assert_eq!(x, 940.0);
+        assert_eq!(y, 480.0);
+        assert!(x + new_w <= area.max_x);
+        assert!(y >= area.min_y);
+        assert!(y + new_h <= area.max_y);
     }
 }

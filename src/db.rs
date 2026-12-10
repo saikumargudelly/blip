@@ -8,6 +8,59 @@ pub const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 pub const MAX_HISTORY_ITEMS: usize = 200;
 pub type IdentityKeypair = ([u8; 32], [u8; 32]);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMode {
+    #[default]
+    Fuzzy,
+    Exact,
+    StartsWith,
+}
+
+impl SearchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fuzzy => "fuzzy",
+            Self::Exact => "exact",
+            Self::StartsWith => "starts_with",
+        }
+    }
+
+    pub fn from_config_str(value: &str) -> Self {
+        match value.trim() {
+            "exact" => Self::Exact,
+            "starts_with" => Self::StartsWith,
+            _ => Self::Fuzzy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppConfig {
+    pub launch_at_login: bool,
+    pub search_mode: SearchMode,
+    pub paste_automatically: bool,
+    pub show_quick_paste_numbers: bool,
+    pub history_limit: usize,
+    pub show_menu_bar_icon: bool,
+    pub show_sync_footer: bool,
+    pub ignored_keywords: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            launch_at_login: true,
+            search_mode: SearchMode::Fuzzy,
+            paste_automatically: true,
+            show_quick_paste_numbers: true,
+            history_limit: MAX_HISTORY_ITEMS,
+            show_menu_bar_icon: true,
+            show_sync_footer: true,
+            ignored_keywords: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryOrigin {
     Local,
@@ -142,14 +195,18 @@ impl ClipboardStore {
             CREATE INDEX IF NOT EXISTS idx_entries_order
                 ON entries(copied_at_ms DESC, seq DESC, id DESC);
 
-            CREATE TRIGGER IF NOT EXISTS trg_entries_limit_200
+            DROP TRIGGER IF EXISTS trg_entries_limit_200;
+            CREATE TRIGGER trg_entries_limit_200
             AFTER INSERT ON entries
             BEGIN
                 DELETE FROM entries
                 WHERE id NOT IN (
                     SELECT id FROM entries
                     ORDER BY copied_at_ms DESC, seq DESC, id DESC
-                    LIMIT 200
+                    LIMIT COALESCE(
+                        (SELECT CAST(value AS INTEGER) FROM config WHERE key = 'history_limit'),
+                        200
+                    )
                 );
             END;
 
@@ -164,6 +221,11 @@ impl ClipboardStore {
                 display_name TEXT NOT NULL,
                 public_key BLOB NOT NULL,
                 paired_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS config (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
             ",
         )
@@ -268,6 +330,114 @@ impl ClipboardStore {
         Ok(rows > 0)
     }
 
+    /// Removes all clipboard history items while leaving identity, trusted peers, and config intact.
+    pub fn clear_all(&self) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM entries", [])
+            .map_err(|e| format!("clear_all failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_config(&self, key: &str) -> Result<Option<String>, String> {
+        use rusqlite::OptionalExtension as _;
+        self.conn
+            .query_row(
+                "SELECT value FROM config WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to read config '{key}': {e}"))
+    }
+
+    pub fn set_config(&self, key: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO config (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(|e| format!("failed to write config '{key}': {e}"))?;
+        Ok(())
+    }
+
+    /// Prunes history to keep at most `max_items` newest entries.
+    pub fn prune_history(&self, max_items: usize) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM entries
+                 WHERE id NOT IN (
+                     SELECT id FROM entries
+                     ORDER BY copied_at_ms DESC, seq DESC, id DESC
+                     LIMIT ?1
+                 )",
+                params![max_items as i64],
+            )
+            .map_err(|e| format!("prune_history failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_app_config(&self) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        if let Ok(Some(v)) = self.get_config("launch_at_login") {
+            cfg.launch_at_login = v != "false";
+        }
+        if let Ok(Some(v)) = self.get_config("search_mode") {
+            cfg.search_mode = SearchMode::from_config_str(&v);
+        }
+        if let Ok(Some(v)) = self.get_config("paste_automatically") {
+            cfg.paste_automatically = v != "false";
+        }
+        if let Ok(Some(v)) = self.get_config("show_quick_paste_numbers") {
+            cfg.show_quick_paste_numbers = v != "false";
+        }
+        if let Ok(Some(v)) = self.get_config("history_limit") {
+            if let Ok(limit) = v.trim().parse::<usize>() {
+                if matches!(limit, 50 | 100 | 200 | 500) {
+                    cfg.history_limit = limit;
+                }
+            }
+        }
+        if let Ok(Some(v)) = self.get_config("show_menu_bar_icon") {
+            cfg.show_menu_bar_icon = v != "false";
+        }
+        if let Ok(Some(v)) = self.get_config("show_sync_footer") {
+            cfg.show_sync_footer = v != "false";
+        }
+        if let Ok(Some(v)) = self.get_config("ignored_keywords") {
+            cfg.ignored_keywords = v
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+        cfg
+    }
+
+    pub fn save_bool_config(&self, key: &str, value: bool) -> Result<(), String> {
+        self.set_config(key, if value { "true" } else { "false" })
+    }
+
+    pub fn save_search_mode(&self, mode: SearchMode) -> Result<(), String> {
+        self.set_config("search_mode", mode.as_str())
+    }
+
+    pub fn save_history_limit(&self, limit: usize) -> Result<(), String> {
+        self.set_config("history_limit", &limit.to_string())?;
+        self.prune_history(limit)
+    }
+
+    pub fn save_ignored_keywords(&self, keywords: &[String]) -> Result<(), String> {
+        let joined = keywords
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.set_config("ignored_keywords", &joined)
+    }
+
     pub fn save_identity(
         &self,
         public_key: &[u8; 32],
@@ -328,6 +498,17 @@ impl ClipboardStore {
             )
             .map_err(|e| format!("failed to upsert trusted peer: {e}"))?;
         Ok(())
+    }
+
+    pub fn remove_trusted_peer(&self, peer_id: &str) -> Result<bool, String> {
+        let rows = self
+            .conn
+            .execute(
+                "DELETE FROM trusted_peers WHERE peer_id = ?1",
+                params![peer_id],
+            )
+            .map_err(|e| format!("failed to remove trusted peer: {e}"))?;
+        Ok(rows > 0)
     }
 
     pub fn get_trusted_peer_key(&self, peer_id: &str) -> Result<Option<[u8; 32]>, String> {
@@ -501,5 +682,76 @@ mod tests {
             Some(peer_key)
         );
         assert_eq!(store.get_trusted_peer_key("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn store_config_and_clear_all_work_as_expected() {
+        let store = ClipboardStore::open_in_memory().unwrap();
+        assert_eq!(store.get_config("global_hotkey").unwrap(), None);
+        store
+            .set_config("global_hotkey", "Meta+Shift+KeyV")
+            .unwrap();
+        assert_eq!(
+            store.get_config("global_hotkey").unwrap().as_deref(),
+            Some("Meta+Shift+KeyV")
+        );
+        store
+            .set_config("global_hotkey", "Alt+Control+KeyV")
+            .unwrap();
+        assert_eq!(
+            store.get_config("global_hotkey").unwrap().as_deref(),
+            Some("Alt+Control+KeyV")
+        );
+
+        store.insert_entry("alpha", 1, EntryOrigin::Local).unwrap();
+        store.insert_entry("beta", 2, EntryOrigin::Local).unwrap();
+        assert_eq!(store.count().unwrap(), 2);
+
+        store.clear_all().unwrap();
+        assert_eq!(store.count().unwrap(), 0);
+        // Config survives history clearing.
+        assert_eq!(
+            store.get_config("global_hotkey").unwrap().as_deref(),
+            Some("Alt+Control+KeyV")
+        );
+    }
+
+    #[test]
+    fn store_app_config_dynamic_history_limit_and_remove_peer() {
+        let store = ClipboardStore::open_in_memory().unwrap();
+        let defaults = store.load_app_config();
+        assert_eq!(defaults, AppConfig::default());
+
+        for i in 0..70 {
+            store
+                .insert_entry(&format!("item-{i}"), i, EntryOrigin::Local)
+                .unwrap();
+        }
+        assert_eq!(store.count().unwrap(), 70);
+        store.save_history_limit(50).unwrap();
+        assert_eq!(store.count().unwrap(), 50);
+
+        store.save_search_mode(SearchMode::StartsWith).unwrap();
+        store
+            .save_bool_config("paste_automatically", false)
+            .unwrap();
+        store
+            .save_ignored_keywords(&["secret-token".to_owned(), "com.1password".to_owned()])
+            .unwrap();
+        let loaded = store.load_app_config();
+        assert_eq!(loaded.history_limit, 50);
+        assert_eq!(loaded.search_mode, SearchMode::StartsWith);
+        assert!(!loaded.paste_automatically);
+        assert_eq!(
+            loaded.ignored_keywords,
+            vec!["secret-token".to_owned(), "com.1password".to_owned()]
+        );
+
+        let peer_key = [5u8; 32];
+        store
+            .upsert_trusted_peer("peer-x", "Studio", &peer_key, 100)
+            .unwrap();
+        assert!(store.remove_trusted_peer("peer-x").unwrap());
+        assert_eq!(store.get_trusted_peer_key("peer-x").unwrap(), None);
     }
 }

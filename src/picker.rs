@@ -1,16 +1,18 @@
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
-use crate::db::{ClipboardEntry, ClipboardStore, MAX_HISTORY_ITEMS};
+use crate::db::{ClipboardEntry, ClipboardStore, SearchMode, MAX_HISTORY_ITEMS};
 
-/// In-memory cache of the bounded 200-item clipboard history paired with `nucleo-matcher`
-/// fuzzy filtering and keyboard selection state (zero SQLite queries per keystroke).
+/// In-memory cache of the bounded clipboard history paired with `nucleo-matcher`
+/// fuzzy/exact/prefix filtering and keyboard selection state (zero SQLite queries per keystroke).
 pub struct PickerState {
     entries: Vec<ClipboardEntry>,
     filtered_indices: Vec<usize>,
     selected: usize,
     matcher: Option<Matcher>,
     utf32_buf: Vec<char>,
+    search_mode: SearchMode,
+    history_limit: usize,
 }
 
 impl Default for PickerState {
@@ -27,7 +29,17 @@ impl PickerState {
             selected: 0,
             matcher: None,
             utf32_buf: Vec::new(),
+            search_mode: SearchMode::Fuzzy,
+            history_limit: MAX_HISTORY_ITEMS,
         }
+    }
+
+    pub fn set_search_mode(&mut self, mode: SearchMode) {
+        self.search_mode = mode;
+    }
+
+    pub fn set_history_limit(&mut self, limit: usize) {
+        self.history_limit = limit.max(1);
     }
 
     /// Releases cached entries and `nucleo-matcher` slab memory when the panel hides.
@@ -40,7 +52,7 @@ impl PickerState {
     }
 
     pub fn load_from_store(&mut self, store: &ClipboardStore, query: &str) -> Result<(), String> {
-        self.entries = store.list_recent(MAX_HISTORY_ITEMS)?;
+        self.entries = store.list_recent(self.history_limit)?;
         self.refilter(query);
         Ok(())
     }
@@ -65,25 +77,45 @@ impl PickerState {
             return;
         }
 
-        let matcher = self
-            .matcher
-            .get_or_insert_with(|| Matcher::new(Config::DEFAULT));
-        let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
-        let mut scored: Vec<(u32, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, entry)| {
-                self.utf32_buf.clear();
-                let haystack = Utf32Str::new(&entry.content, &mut self.utf32_buf);
-                pattern.score(haystack, matcher).map(|score| (score, idx))
-            })
-            .collect();
+        match self.search_mode {
+            SearchMode::Fuzzy => {
+                let matcher = self
+                    .matcher
+                    .get_or_insert_with(|| Matcher::new(Config::DEFAULT));
+                let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
+                let mut scored: Vec<(u32, usize)> = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, entry)| {
+                        self.utf32_buf.clear();
+                        let haystack = Utf32Str::new(&entry.content, &mut self.utf32_buf);
+                        pattern.score(haystack, matcher).map(|score| (score, idx))
+                    })
+                    .collect();
 
-        // Sort higher score first, breaking ties by smaller `original_index` (most recent first).
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        self.filtered_indices
-            .extend(scored.into_iter().map(|(_, idx)| idx));
+                // Sort higher score first, breaking ties by smaller `original_index` (most recent first).
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                self.filtered_indices
+                    .extend(scored.into_iter().map(|(_, idx)| idx));
+            }
+            SearchMode::Exact => {
+                let needle = trimmed.to_lowercase();
+                for (idx, entry) in self.entries.iter().enumerate() {
+                    if entry.content.to_lowercase().contains(&needle) {
+                        self.filtered_indices.push(idx);
+                    }
+                }
+            }
+            SearchMode::StartsWith => {
+                let needle = trimmed.to_lowercase();
+                for (idx, entry) in self.entries.iter().enumerate() {
+                    if entry.content.to_lowercase().starts_with(&needle) {
+                        self.filtered_indices.push(idx);
+                    }
+                }
+            }
+        }
         self.clamp_selection();
     }
 
@@ -139,6 +171,11 @@ impl PickerState {
             self.refilter(query);
         }
         Ok(deleted)
+    }
+
+    /// Clears all in-memory cached entries and resets selection.
+    pub fn clear(&mut self) {
+        self.clear_for_idle();
     }
 }
 

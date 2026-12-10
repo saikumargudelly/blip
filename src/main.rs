@@ -2,13 +2,14 @@
 
 use std::env;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{atomic::AtomicU32, Arc};
 
 use auto_launch::AutoLaunchBuilder;
 
 use blip::db::{default_db_path, ClipboardStore};
 use blip::hotkey::{
-    default_hotkey, spawn_hotkey_thread, EguiWakeSink, UiCommandSink, VisibilityState,
+    default_hotkey, parse_hotkey, spawn_hotkey_thread, EguiWakeSink, LiveHotkeyRebinder,
+    UiCommandSink, VisibilityState, CONFIG_KEY_GLOBAL_HOTKEY,
 };
 use blip::platform::PlatformWindow;
 use blip::shell::{build_native_options, BlipApp};
@@ -20,27 +21,37 @@ fn run() -> Result<(), String> {
     // Initialize SQLite schema upfront before launching background watchers.
     let db_path = default_db_path()?;
     let ui_store = ClipboardStore::open(&db_path)?;
+    let initial_config = ui_store.load_app_config();
+    let _ = set_auto_launch_enabled(initial_config.launch_at_login);
     let suppression = Arc::new(SuppressionRegistry::new());
 
     // Must be initialized and kept alive on the main thread (macOS & Win32 message-loop requirement).
     let hotkey_manager = GlobalHotKeyManager::new()
         .map_err(|err| format!("failed to initialize GlobalHotKeyManager: {err}"))?;
-    let hotkey = default_hotkey();
+    let hotkey = ui_store
+        .get_config(CONFIG_KEY_GLOBAL_HOTKEY)
+        .ok()
+        .flatten()
+        .and_then(|spec| parse_hotkey(&spec).ok())
+        .unwrap_or_else(default_hotkey);
     hotkey_manager.register(hotkey).map_err(|err| {
         format!(
             "failed to register global shortcut ({hotkey}): {err} (is another Blip instance running?)"
         )
     })?;
 
+    let active_hotkey_id = Arc::new(AtomicU32::new(hotkey.id()));
+    let hotkey_rebinder =
+        LiveHotkeyRebinder::new(hotkey_manager, hotkey, Arc::clone(&active_hotkey_id));
     let visibility = Arc::new(VisibilityState::new());
     let visibility_for_app = Arc::clone(&visibility);
-    let hotkey_id = hotkey.id();
     let native_options = build_native_options();
 
-    let run_result = eframe::run_native(
+    eframe::run_native(
         "Blip",
         native_options,
         Box::new(move |cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             let ctx_for_sync = cc.egui_ctx.clone();
             let sync_guard = SyncGuard::start(
                 db_path.clone(),
@@ -62,11 +73,17 @@ fn run() -> Result<(), String> {
 
             #[cfg(target_os = "macos")]
             let (platform, sink): (Arc<dyn PlatformWindow>, Arc<dyn UiCommandSink>) = {
+                let sink: Arc<dyn UiCommandSink> =
+                    Arc::new(EguiWakeSink::from_creation_context(cc));
                 let mac_panel = Arc::new(
-                    blip::platform::macos::MacOsPlatformWindow::install_from_creation_context(cc)
-                        .map_err(std::io::Error::other)?,
+                    blip::platform::macos::MacOsPlatformWindow::install_from_creation_context(
+                        cc,
+                        Arc::clone(&visibility_for_app),
+                        Arc::clone(&sink),
+                    )
+                    .map_err(std::io::Error::other)?,
                 );
-                let sink = Arc::new(EguiWakeSink::from_creation_context(cc));
+                mac_panel.set_status_item_visible(initial_config.show_menu_bar_icon);
                 (mac_panel, sink)
             };
 
@@ -91,7 +108,7 @@ fn run() -> Result<(), String> {
             );
 
             let _hotkey_thread = spawn_hotkey_thread(
-                hotkey_id,
+                Arc::clone(&active_hotkey_id),
                 Arc::clone(&visibility_for_app),
                 Arc::clone(&sink),
             )?;
@@ -104,15 +121,13 @@ fn run() -> Result<(), String> {
                     suppression,
                     Some(watcher_guard),
                 )
-                .with_sync(sync_guard),
+                .with_sync(sync_guard)
+                .with_hotkey_rebinder(Box::new(hotkey_rebinder))
+                .with_auto_launch_setter(Box::new(set_auto_launch_enabled)),
             ))
         }),
     )
-    .map_err(|err| format!("eframe runtime error: {err}"));
-
-    // Explicitly retain `hotkey_manager` until after the native event loop exits.
-    drop(hotkey_manager);
-    run_result
+    .map_err(|err| format!("eframe runtime error: {err}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -139,44 +154,47 @@ fn ensure_macos_accessibility_trusted() {
     }
 }
 
-fn ensure_auto_launch() {
-    if let Ok(current_exe) = env::current_exe() {
-        let app_name = "Blip";
+fn set_auto_launch_enabled(enabled: bool) -> Result<(), String> {
+    let current_exe = env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let app_name = "Blip";
 
-        // macOS: resolve the path up to the .app bundle root when running as a bundle.
-        #[cfg(target_os = "macos")]
-        let app_path = current_exe
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "app"))
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| current_exe.to_string_lossy().into_owned());
+    // macOS: resolve the path up to the .app bundle root when running as a bundle.
+    #[cfg(target_os = "macos")]
+    let app_path = current_exe
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "app"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| current_exe.to_string_lossy().into_owned());
 
-        // Windows & fallback: use the raw executable path.
-        #[cfg(not(target_os = "macos"))]
-        let app_path = current_exe.to_string_lossy().into_owned();
+    // Windows & fallback: use the raw executable path.
+    #[cfg(not(target_os = "macos"))]
+    let app_path = current_exe.to_string_lossy().into_owned();
 
-        if let Ok(auto) = AutoLaunchBuilder::new()
-            .set_app_name(app_name)
-            .set_app_path(&app_path)
-            .set_use_launch_agent(true)
-            .build()
-        {
-            if let Ok(is_enabled) = auto.is_enabled() {
-                if !is_enabled {
-                    let _ = auto.enable();
-                }
-            }
-        }
+    let auto = AutoLaunchBuilder::new()
+        .set_app_name(app_name)
+        .set_app_path(&app_path)
+        .set_use_launch_agent(true)
+        .build()
+        .map_err(|e| format!("AutoLaunchBuilder failed: {e}"))?;
+
+    let is_enabled = auto
+        .is_enabled()
+        .map_err(|e| format!("auto-launch check failed: {e}"))?;
+    if enabled && !is_enabled {
+        auto.enable()
+            .map_err(|e| format!("auto-launch enable failed: {e}"))?;
+    } else if !enabled && is_enabled {
+        auto.disable()
+            .map_err(|e| format!("auto-launch disable failed: {e}"))?;
     }
+    Ok(())
 }
 
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     ensure_macos_accessibility_trusted();
-
-    ensure_auto_launch();
 
     match run() {
         Ok(()) => ExitCode::SUCCESS,

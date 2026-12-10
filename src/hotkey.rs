@@ -1,10 +1,17 @@
-use std::sync::{mpsc::RecvError, Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    mpsc::RecvError,
+    Arc, Mutex,
+};
 use std::thread::{self, JoinHandle};
 
 use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers, CMD_OR_CTRL},
-    GlobalHotKeyEvent, GlobalHotKeyEventReceiver, HotKeyState,
+    GlobalHotKeyEvent, GlobalHotKeyEventReceiver, GlobalHotKeyManager, HotKeyState,
 };
+
+pub const CONFIG_KEY_GLOBAL_HOTKEY: &str = "global_hotkey";
 
 #[cfg(target_os = "windows")]
 use crate::platform::windows::WindowsPlatformWindow;
@@ -210,18 +217,234 @@ pub fn default_hotkey() -> HotKey {
     HotKey::new(Some(CMD_OR_CTRL | Modifiers::ALT), Code::KeyV)
 }
 
+/// Parses a persisted hotkey string (e.g., `"Meta+Shift+KeyV"` or `"Cmd+Option+V"`).
+pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("hotkey string cannot be empty".to_owned());
+    }
+    trimmed
+        .parse::<HotKey>()
+        .map_err(|err| format!("invalid hotkey '{trimmed}': {err}"))
+}
+
+/// Serializes a `HotKey` into a canonical string accepted by `parse_hotkey`.
+pub fn serialize_hotkey(hotkey: HotKey) -> String {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if hotkey.mods.contains(Modifiers::META) || hotkey.mods.contains(Modifiers::SUPER) {
+        parts.push("Super");
+    }
+    if hotkey.mods.contains(Modifiers::CONTROL) {
+        parts.push("Control");
+    }
+    if hotkey.mods.contains(Modifiers::ALT) {
+        parts.push("Alt");
+    }
+    if hotkey.mods.contains(Modifiers::SHIFT) {
+        parts.push("Shift");
+    }
+    let code_str = hotkey.key.to_string();
+    if parts.is_empty() {
+        code_str
+    } else {
+        format!("{}+{code_str}", parts.join("+"))
+    }
+}
+
+/// Formats a `HotKey` into a human-friendly platform label (e.g. `"Cmd+Option+V"`).
+pub fn format_hotkey_display(hotkey: HotKey) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if hotkey.mods.contains(Modifiers::CONTROL) {
+            parts.push("Ctrl".to_owned());
+        }
+        if hotkey.mods.contains(Modifiers::ALT) {
+            parts.push("Option".to_owned());
+        }
+        if hotkey.mods.contains(Modifiers::SHIFT) {
+            parts.push("Shift".to_owned());
+        }
+        if hotkey.mods.contains(Modifiers::META) || hotkey.mods.contains(Modifiers::SUPER) {
+            parts.push("Cmd".to_owned());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if hotkey.mods.contains(Modifiers::CONTROL) {
+            parts.push("Ctrl".to_owned());
+        }
+        if hotkey.mods.contains(Modifiers::ALT) {
+            parts.push("Alt".to_owned());
+        }
+        if hotkey.mods.contains(Modifiers::SHIFT) {
+            parts.push("Shift".to_owned());
+        }
+        if hotkey.mods.contains(Modifiers::META) || hotkey.mods.contains(Modifiers::SUPER) {
+            parts.push("Win".to_owned());
+        }
+    }
+    let raw = hotkey.key.to_string();
+    let short = raw
+        .strip_prefix("Key")
+        .or_else(|| raw.strip_prefix("Digit"))
+        .unwrap_or(&raw);
+    parts.push(short.to_owned());
+    parts.join("+")
+}
+
+/// Maps an `egui::Key` to a `global_hotkey::hotkey::Code` when supported for global shortcuts.
+pub fn egui_key_to_code(key: egui::Key) -> Option<Code> {
+    use egui::Key;
+    match key {
+        Key::A => Some(Code::KeyA),
+        Key::B => Some(Code::KeyB),
+        Key::C => Some(Code::KeyC),
+        Key::D => Some(Code::KeyD),
+        Key::E => Some(Code::KeyE),
+        Key::F => Some(Code::KeyF),
+        Key::G => Some(Code::KeyG),
+        Key::H => Some(Code::KeyH),
+        Key::I => Some(Code::KeyI),
+        Key::J => Some(Code::KeyJ),
+        Key::K => Some(Code::KeyK),
+        Key::L => Some(Code::KeyL),
+        Key::M => Some(Code::KeyM),
+        Key::N => Some(Code::KeyN),
+        Key::O => Some(Code::KeyO),
+        Key::P => Some(Code::KeyP),
+        Key::Q => Some(Code::KeyQ),
+        Key::R => Some(Code::KeyR),
+        Key::S => Some(Code::KeyS),
+        Key::T => Some(Code::KeyT),
+        Key::U => Some(Code::KeyU),
+        Key::V => Some(Code::KeyV),
+        Key::W => Some(Code::KeyW),
+        Key::X => Some(Code::KeyX),
+        Key::Y => Some(Code::KeyY),
+        Key::Z => Some(Code::KeyZ),
+        Key::Num0 => Some(Code::Digit0),
+        Key::Num1 => Some(Code::Digit1),
+        Key::Num2 => Some(Code::Digit2),
+        Key::Num3 => Some(Code::Digit3),
+        Key::Num4 => Some(Code::Digit4),
+        Key::Num5 => Some(Code::Digit5),
+        Key::Num6 => Some(Code::Digit6),
+        Key::Num7 => Some(Code::Digit7),
+        Key::Num8 => Some(Code::Digit8),
+        Key::Num9 => Some(Code::Digit9),
+        Key::F1 => Some(Code::F1),
+        Key::F2 => Some(Code::F2),
+        Key::F3 => Some(Code::F3),
+        Key::F4 => Some(Code::F4),
+        Key::F5 => Some(Code::F5),
+        Key::F6 => Some(Code::F6),
+        Key::F7 => Some(Code::F7),
+        Key::F8 => Some(Code::F8),
+        Key::F9 => Some(Code::F9),
+        Key::F10 => Some(Code::F10),
+        Key::F11 => Some(Code::F11),
+        Key::F12 => Some(Code::F12),
+        Key::Space => Some(Code::Space),
+        Key::Minus => Some(Code::Minus),
+        Key::Equals => Some(Code::Equal),
+        Key::OpenBracket => Some(Code::BracketLeft),
+        Key::CloseBracket => Some(Code::BracketRight),
+        Key::Semicolon => Some(Code::Semicolon),
+        Key::Quote => Some(Code::Quote),
+        Key::Comma => Some(Code::Comma),
+        Key::Period => Some(Code::Period),
+        Key::Slash => Some(Code::Slash),
+        Key::Backslash => Some(Code::Backslash),
+        Key::Backtick => Some(Code::Backquote),
+        _ => None,
+    }
+}
+
+/// Converts held `egui` modifiers and key presses into a `HotKey` requiring at least one modifier.
+pub fn hotkey_from_egui_chord(
+    modifiers: egui::Modifiers,
+    keys_down: &HashSet<egui::Key>,
+) -> Option<HotKey> {
+    let mut mods = Modifiers::empty();
+    if modifiers.ctrl {
+        mods |= Modifiers::CONTROL;
+    }
+    if modifiers.alt {
+        mods |= Modifiers::ALT;
+    }
+    if modifiers.shift {
+        mods |= Modifiers::SHIFT;
+    }
+    if modifiers.mac_cmd || modifiers.command && !modifiers.ctrl {
+        mods |= Modifiers::SUPER;
+    }
+    if mods.is_empty() {
+        return None;
+    }
+
+    let code = keys_down.iter().copied().find_map(egui_key_to_code)?;
+    Some(HotKey::new(Some(mods), code))
+}
+
+/// Main-thread abstraction for dynamically rebinding the active global hotkey.
+pub trait HotkeyRebinder {
+    fn current_hotkey(&self) -> HotKey;
+    fn rebind(&mut self, new_hotkey: HotKey) -> Result<(), String>;
+}
+
+/// Live `GlobalHotKeyManager` controller owned on the main thread by `BlipApp`.
+pub struct LiveHotkeyRebinder {
+    manager: GlobalHotKeyManager,
+    current: HotKey,
+    active_id: Arc<AtomicU32>,
+}
+
+impl LiveHotkeyRebinder {
+    pub fn new(manager: GlobalHotKeyManager, current: HotKey, active_id: Arc<AtomicU32>) -> Self {
+        Self {
+            manager,
+            current,
+            active_id,
+        }
+    }
+}
+
+impl HotkeyRebinder for LiveHotkeyRebinder {
+    fn current_hotkey(&self) -> HotKey {
+        self.current
+    }
+
+    fn rebind(&mut self, new_hotkey: HotKey) -> Result<(), String> {
+        if new_hotkey == self.current {
+            return Ok(());
+        }
+        self.manager
+            .unregister(self.current)
+            .map_err(|err| format!("failed to unregister previous hotkey: {err}"))?;
+        if let Err(err) = self.manager.register(new_hotkey) {
+            let _ = self.manager.register(self.current);
+            return Err(format!("failed to register new hotkey: {err}"));
+        }
+        self.current = new_hotkey;
+        self.active_id.store(new_hotkey.id(), Ordering::Release);
+        Ok(())
+    }
+}
+
 /// Blocks on `receiver.recv()` until disconnected, toggling panel visibility on matching
 /// `HotKeyState::Pressed` events and waking the UI via `sink`.
 pub fn run_hotkey_loop<R>(
     receiver: &R,
-    expected_hotkey_id: u32,
+    active_hotkey_id: &AtomicU32,
     visibility: &VisibilityState,
     sink: &dyn UiCommandSink,
 ) where
     R: HotkeyEventSource,
 {
     while let Ok(event) = receiver.recv() {
-        if event.id == expected_hotkey_id && event.state == HotKeyState::Pressed {
+        let expected_id = active_hotkey_id.load(Ordering::Acquire);
+        if event.id == expected_id && event.state == HotKeyState::Pressed {
             let next_visible = visibility.toggle();
             sink.set_panel_visible(next_visible);
         }
@@ -230,7 +453,7 @@ pub fn run_hotkey_loop<R>(
 
 /// Spawns the named `blip-hotkey` background thread blocking on `GlobalHotKeyEvent::receiver()`.
 pub fn spawn_hotkey_thread(
-    expected_hotkey_id: u32,
+    active_hotkey_id: Arc<AtomicU32>,
     visibility: Arc<VisibilityState>,
     sink: Arc<dyn UiCommandSink>,
 ) -> std::io::Result<JoinHandle<()>> {
@@ -238,7 +461,7 @@ pub fn spawn_hotkey_thread(
         .name("blip-hotkey".to_owned())
         .spawn(move || {
             let receiver = GlobalHotKeyEvent::receiver();
-            run_hotkey_loop(receiver, expected_hotkey_id, &visibility, sink.as_ref());
+            run_hotkey_loop(receiver, &active_hotkey_id, &visibility, sink.as_ref());
         })
 }
 
@@ -301,6 +524,8 @@ pub(crate) mod tests {
     #[test]
     fn hotkey_loop_toggles_only_on_matching_pressed_events_and_syncs_with_ui_dismiss() {
         let hk = default_hotkey();
+        let active_id = Arc::new(AtomicU32::new(hk.id()));
+        let active_id_thread = Arc::clone(&active_id);
         let (tx, rx) = mpsc::channel();
         let visibility = Arc::new(VisibilityState::new());
         let sink = Arc::new(RecordingSink::default());
@@ -308,7 +533,7 @@ pub(crate) mod tests {
         let vis_thread = Arc::clone(&visibility);
         let sink_thread: Arc<dyn UiCommandSink> = sink.clone();
         let handle = std::thread::spawn(move || {
-            run_hotkey_loop(&rx, hk.id(), &vis_thread, sink_thread.as_ref());
+            run_hotkey_loop(&rx, &active_id_thread, &vis_thread, sink_thread.as_ref());
         });
 
         // 1. Unrelated hotkey ID must be ignored.
@@ -354,5 +579,29 @@ pub(crate) mod tests {
 
         assert_eq!(sink.recorded(), vec![true, true, false]);
         assert!(!visibility.is_visible());
+    }
+
+    #[test]
+    fn hotkey_serialize_parse_roundtrip_and_egui_chord_capture() {
+        let hk = default_hotkey();
+        let encoded = serialize_hotkey(hk);
+        let decoded = parse_hotkey(&encoded).expect("serialized hotkey must parse");
+        assert_eq!(decoded, hk);
+        assert!(format_hotkey_display(hk).ends_with("+V"));
+
+        let mut keys = HashSet::new();
+        keys.insert(egui::Key::B);
+        // Rejects bare key without modifiers.
+        assert_eq!(hotkey_from_egui_chord(egui::Modifiers::NONE, &keys), None);
+
+        let mods = egui::Modifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        let captured = hotkey_from_egui_chord(mods, &keys).expect("chord with modifiers");
+        assert_eq!(captured.key, Code::KeyB);
+        assert!(captured.mods.contains(Modifiers::ALT));
+        assert!(captured.mods.contains(Modifiers::SHIFT));
     }
 }

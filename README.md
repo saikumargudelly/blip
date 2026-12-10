@@ -1,22 +1,35 @@
 # Blip
 
-An ultra-lightweight (`< 40 MB` idle RAM), Rust-powered, strictly keyboard-driven clipboard manager for macOS and Windows with zero-cloud, encrypted P2P LAN sync.
+An ultra-lightweight (`< 40 MB` idle RAM), Rust-powered, keyboard-driven clipboard manager for macOS and Windows with OS-native Liquid Glass styling and zero-cloud, encrypted P2P LAN sync.
 
-Built natively on `eframe` / `egui` using the `glow` OpenGL backend (no Electron, Tauri, webviews, or `wgpu`), backed by a 200-item bounded SQLite history store and password-manager-safe OS clipboard watchers.
+Built natively on `eframe` / `egui` using the `glow` OpenGL backend (no Electron, Tauri, webviews, or `wgpu`), backed by a configurable SQLite history store (default 200 items, `50`/`100`/`200`/`500` selectable) and password-manager-safe OS clipboard watchers.
 
 ---
 
-## Keyboard Shortcuts
+## Keyboard Shortcuts & UI Controls
 
 | Action | macOS | Windows |
 |---|---|---|
-| **Summon / Toggle Panel** | `Cmd + Option + V` | `Ctrl + Alt + V` |
+| **Summon / Toggle Panel** | `Cmd + Option + V` (rebindable) *(or click Menu Bar paperclip)* | `Ctrl + Alt + V` (rebindable) |
 | **Navigate History** | `Up` / `Down` or `Ctrl + P` / `Ctrl + N` | `Up` / `Down` or `Ctrl + P` / `Ctrl + N` |
 | **Paste Selected Entry** | `Enter` | `Enter` |
+| **Quick-Paste Top 9** | `Cmd + 1` .. `Cmd + 9` | `Ctrl + 1` .. `Ctrl + 9` |
 | **Delete Selected Entry** | `Cmd + Backspace` | `Ctrl + Delete` |
+| **Open / Close Preferences** | `Cmd + ,` *(or Gear icon)* | `Ctrl + ,` *(or Gear icon)* |
+| **Clear Clipboard & History** | Header Trash icon | Header Trash icon |
 | **Dismiss Without Pasting** | `Esc` (or click outside) | `Esc` (or click outside) |
 
-> Typing anywhere inside the panel automatically routes keystrokes into the `nucleo-matcher` fuzzy search bar.
+> Typing anywhere inside the panel automatically routes keystrokes into the search bar (`Fuzzy`, `Exact`, or `Starts with` modes).
+
+---
+
+## Tabbed Preferences (`Cmd + ,` / `Ctrl + ,`)
+
+- **General:** Toggle **Launch at login**, record a custom global summon shortcut, choose **Search Mode** (`Fuzzy`, `Exact`, `Starts with`), and configure auto-paste / quick-paste numbers.
+- **Storage:** Set the SQLite history limit (`50`, `100`, `200`, `500`), inspect stored item count, or clear all history.
+- **Appearance:** Show or hide the macOS menu bar icon and bottom sync status footer.
+- **Ignore:** Password managers (`ConcealedType`, `TransientType`, 1Password, Windows `ExcludeClipboardContentFromMonitorProcessing`) are always blocked automatically; add custom ignored keywords or bundle IDs here.
+- **LAN Sync:** View your local `Peer ID`, generate a 6-digit pairing PIN, connect to a peer by IP/host + PIN, or remove paired devices.
 
 ---
 
@@ -24,7 +37,7 @@ Built natively on `eframe` / `egui` using the `glow` OpenGL backend (no Electron
 
 Blip discovers peers on your local network via link-local mDNS (`_blip-sync._tcp.local.`), pairs devices using a 6-digit **SPAKE2** PIN exchange to establish trusted **`ed25519-dalek`** identities, and transfers clipboard updates over encrypted **`Noise_XX`** (`snow`) TCP streams.
 
-All pairing commands run directly from the search bar—no mouse or settings window required:
+You can pair from the **Preferences -> LAN Sync** tab (or the bottom footer's **Pair Device** button), or directly from the search bar:
 
 1. **On Machine A:** Summon Blip and type:
    ```text
@@ -44,11 +57,11 @@ All pairing commands run directly from the search bar—no mouse or settings win
 
 ## Installation
 
-### Download Prebuilt Releases
+### Download Prebuilt Releases (`v0.1.0`+)
 1. Download the archive for your platform from the **GitHub Releases** page:
    - **macOS (Apple Silicon):** `Blip-macos-aarch64.zip` (extract `Blip.app` into `/Applications`)
    - **Windows (x64):** `blip.exe`
-2. **macOS Accessibility Permissions:** On first launch, Blip checks `AXIsProcessTrustedWithOptions`. If Accessibility access has not been granted yet, Blip alerts you and opens **System Settings → Privacy & Security → Accessibility**. Toggle **Blip** on and relaunch so `Cmd + V` paste simulation works across apps.
+2. **macOS Accessibility Permissions:** On first launch, Blip checks `AXIsProcessTrustedWithOptions`. If Accessibility access has not been granted yet, Blip alerts you and opens **System Settings -> Privacy & Security -> Accessibility** (or **Device Control and Data Access**). Toggle **Blip** on and relaunch so `Cmd + V` paste simulation works across apps.
 
 ### Build from Source
 ```bash

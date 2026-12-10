@@ -27,6 +27,7 @@ pub fn start_watcher(ingestor: ClipboardIngestor) -> Result<WatcherGuard, String
 
     Ok(WatcherGuard {
         stop_flag,
+        ignored_keywords: std::sync::Arc::default(),
         join_handle: Some(join_handle),
     })
 }

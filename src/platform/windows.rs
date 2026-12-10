@@ -1,19 +1,21 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
-    SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
 };
 
 use super::{clamp_origin_to_work_area, PlatformWindow, WorkArea};
@@ -26,6 +28,7 @@ pub struct WindowsPlatformWindow {
     own_hwnd: isize,
     stored_foreground: Mutex<Option<isize>>,
     native_backdrop: bool,
+    last_scale_bits: AtomicU32,
 }
 
 impl WindowsPlatformWindow {
@@ -35,6 +38,7 @@ impl WindowsPlatformWindow {
             own_hwnd,
             stored_foreground: Mutex::new(None),
             native_backdrop,
+            last_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
         }
     }
 
@@ -125,7 +129,10 @@ impl PlatformWindow for WindowsPlatformWindow {
             return;
         }
         let own = HWND(self.own_hwnd);
-        let scale = f64::from(pixels_per_point.max(1.0));
+        let scale_f32 = pixels_per_point.max(1.0);
+        self.last_scale_bits
+            .store(scale_f32.to_bits(), Ordering::Release);
+        let scale = f64::from(scale_f32);
         let w_phys = (f64::from(panel_width) * scale).round();
         let h_phys = (f64::from(panel_height) * scale).round();
 
@@ -176,6 +183,61 @@ impl PlatformWindow for WindowsPlatformWindow {
         }
 
         let _ = Self::force_foreground(self.own_hwnd);
+    }
+
+    fn set_panel_size(&self, width: f32, height: f32) {
+        self.reclamp_to_screen(width, height);
+    }
+
+    fn reclamp_to_screen(&self, width: f32, height: f32) {
+        if self.own_hwnd == 0 {
+            return;
+        }
+        let own = HWND(self.own_hwnd);
+        let scale =
+            f64::from(f32::from_bits(self.last_scale_bits.load(Ordering::Acquire)).max(1.0));
+        let w_phys = (f64::from(width) * scale).round();
+        let h_phys = (f64::from(height) * scale).round();
+
+        // SAFETY: `GetWindowRect`, `MonitorFromWindow`, `GetMonitorInfoW`, and `SetWindowPos`
+        // operate on valid stack structs and the live `eframe` HWND.
+        unsafe {
+            let mut rect = RECT::default();
+            if GetWindowRect(own, &mut rect).is_err() {
+                return;
+            }
+            let hmon = MonitorFromWindow(own, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let (ox, oy) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let area = WorkArea {
+                    min_x: f64::from(mi.rcWork.left),
+                    min_y: f64::from(mi.rcWork.top),
+                    max_x: f64::from(mi.rcWork.right),
+                    max_y: f64::from(mi.rcWork.bottom),
+                };
+                clamp_origin_to_work_area(
+                    f64::from(rect.left),
+                    f64::from(rect.top),
+                    w_phys,
+                    h_phys,
+                    area,
+                )
+            } else {
+                (f64::from(rect.left), f64::from(rect.top))
+            };
+            let _ = SetWindowPos(
+                own,
+                HWND_TOPMOST,
+                ox as i32,
+                oy as i32,
+                w_phys as i32,
+                h_phys as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
 
     fn hide_and_restore_focus(&self, restore_focus: bool) -> bool {
