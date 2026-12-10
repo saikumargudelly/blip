@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::env;
 use std::process::ExitCode;
 use std::sync::Arc;
+
+use auto_launch::AutoLaunchBuilder;
 
 use blip::db::{default_db_path, ClipboardStore};
 use blip::hotkey::{
@@ -136,9 +139,44 @@ fn ensure_macos_accessibility_trusted() {
     }
 }
 
+fn ensure_auto_launch() {
+    if let Ok(current_exe) = env::current_exe() {
+        let app_name = "Blip";
+
+        // macOS: resolve the path up to the .app bundle root when running as a bundle.
+        #[cfg(target_os = "macos")]
+        let app_path = current_exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "app"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| current_exe.to_string_lossy().into_owned());
+
+        // Windows & fallback: use the raw executable path.
+        #[cfg(not(target_os = "macos"))]
+        let app_path = current_exe.to_string_lossy().into_owned();
+
+        if let Ok(auto) = AutoLaunchBuilder::new()
+            .set_app_name(app_name)
+            .set_app_path(&app_path)
+            .set_use_launch_agent(true)
+            .build()
+        {
+            if let Ok(is_enabled) = auto.is_enabled() {
+                if !is_enabled {
+                    let _ = auto.enable();
+                }
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     ensure_macos_accessibility_trusted();
+
+    ensure_auto_launch();
 
     match run() {
         Ok(()) => ExitCode::SUCCESS,
