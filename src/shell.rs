@@ -5,6 +5,7 @@ use crate::hotkey::{UiCommandSink, VisibilityState};
 use crate::paste::spawn_paste_background;
 use crate::picker::PickerState;
 use crate::platform::PlatformWindow;
+use crate::sync::{parse_slash_command, SlashCommand, SyncGuard, SyncHandle};
 use crate::watcher::{SuppressionRegistry, WatcherGuard};
 
 pub const PANEL_WIDTH: f32 = 480.0;
@@ -61,10 +62,13 @@ pub struct BlipApp {
     store: ClipboardStore,
     suppression: Arc<SuppressionRegistry>,
     _watcher: Option<WatcherGuard>,
+    sync_handle: Option<SyncHandle>,
+    _sync_guard: Option<SyncGuard>,
     picker: PickerState,
     paste_in_flight: Arc<AtomicBool>,
     paste_launcher: PasteLauncher,
     query: String,
+    status_banner: Option<String>,
     first_frame_settled: bool,
     was_visible: bool,
     summoned_generation: Option<u64>,
@@ -91,6 +95,12 @@ impl BlipApp {
         )
     }
 
+    pub fn with_sync(mut self, guard: SyncGuard) -> Self {
+        self.sync_handle = Some(guard.handle());
+        self._sync_guard = Some(guard);
+        self
+    }
+
     pub fn with_paste_launcher(
         visibility: Arc<VisibilityState>,
         sink: Arc<dyn UiCommandSink>,
@@ -107,10 +117,13 @@ impl BlipApp {
             store,
             suppression,
             _watcher: watcher,
+            sync_handle: None,
+            _sync_guard: None,
             picker: PickerState::new(),
             paste_in_flight: Arc::new(AtomicBool::new(false)),
             paste_launcher,
             query: String::new(),
+            status_banner: None,
             first_frame_settled: false,
             was_visible: false,
             summoned_generation: None,
@@ -172,10 +185,17 @@ impl BlipApp {
         if self.summoned_generation != Some(snap.generation) {
             self.summoned_generation = Some(snap.generation);
             self.query.clear();
+            self.status_banner = None;
             self.picker.set_selected(0);
             let _ = self.picker.load_from_store(&self.store, &self.query);
             self.platform
                 .show_near_cursor(PANEL_WIDTH, PANEL_HEIGHT, ctx.pixels_per_point());
+        } else if self
+            .sync_handle
+            .as_ref()
+            .is_some_and(SyncHandle::take_remote_dirty)
+        {
+            let _ = self.picker.load_from_store(&self.store, &self.query);
         }
 
         let (
@@ -231,6 +251,12 @@ impl BlipApp {
         }
 
         if enter_pressed {
+            if let Some(cmd) = parse_slash_command(&self.query) {
+                self.handle_slash_command(cmd);
+                self.query.clear();
+                self.picker.refilter("");
+                return;
+            }
             if let Some(payload) = self.picker.selected_entry().map(|e| e.content.clone()) {
                 self.suppression.suppress_text(&payload);
                 if self.dismiss_from_ui(snap.generation, true) {
@@ -245,7 +271,7 @@ impl BlipApp {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .id(search_id)
-                    .hint_text("Type to filter clipboard history…")
+                    .hint_text("Filter history or /pair, /peers…")
                     .desired_width(f32::INFINITY),
             );
             if response.changed() {
@@ -253,6 +279,9 @@ impl BlipApp {
             }
             if !response.has_focus() || has_text_input {
                 ui.memory_mut(|m| m.request_focus(search_id));
+            }
+            if let Some(ref banner) = self.status_banner {
+                ui.small(banner);
             }
             ui.separator();
 
@@ -270,6 +299,44 @@ impl BlipApp {
                     }
                 });
         });
+    }
+
+    fn handle_slash_command(&mut self, cmd: SlashCommand) {
+        let Some(ref sync) = self.sync_handle else {
+            self.status_banner = Some("LAN sync unavailable".to_owned());
+            return;
+        };
+        match cmd {
+            SlashCommand::OpenPairingWindow => {
+                let (name, pin) = sync.open_pairing_window();
+                self.status_banner = Some(format!(
+                    "Pairing open (60s) as '{name}' — run: /pair {name} {pin}"
+                ));
+            }
+            SlashCommand::PairWithPeer { target, pin } => {
+                self.status_banner = Some(match sync.pair_with_target(target, pin) {
+                    Ok(peer_name) => format!("Paired with '{peer_name}'"),
+                    Err(err) => format!("Pairing failed: {err}"),
+                });
+            }
+            SlashCommand::ListPeers => {
+                let trusted = self.store.list_trusted_peers().unwrap_or_default();
+                let discovered = sync.discovered_peers();
+                self.status_banner = Some(format!(
+                    "Trusted: {} | Discovered on LAN: {}",
+                    trusted
+                        .iter()
+                        .map(|p| p.display_name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    discovered
+                        .iter()
+                        .map(|p| format!("{} ({})", p.display_name, p.addr))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
     }
 }
 

@@ -9,6 +9,7 @@ use blip::hotkey::{
 };
 use blip::platform::PlatformWindow;
 use blip::shell::{build_native_options, BlipApp};
+use blip::sync::SyncGuard;
 use blip::watcher::{SuppressionRegistry, WatcherGuard};
 use global_hotkey::GlobalHotKeyManager;
 
@@ -37,11 +38,22 @@ fn run() -> Result<(), String> {
         "Blip",
         native_options,
         Box::new(move |cc| {
+            let ctx_for_sync = cc.egui_ctx.clone();
+            let sync_guard = SyncGuard::start(
+                db_path.clone(),
+                Some(Arc::new(move || ctx_for_sync.request_repaint())),
+            )
+            .map_err(std::io::Error::other)?;
+            let sync_handle = sync_guard.handle();
+
             let ctx_for_watcher = cc.egui_ctx.clone();
             let watcher_guard = WatcherGuard::start(
                 db_path,
                 Arc::clone(&suppression),
-                Some(Arc::new(move || ctx_for_watcher.request_repaint())),
+                Some(Arc::new(move |text| {
+                    sync_handle.notify_local_copy(text.to_owned());
+                    ctx_for_watcher.request_repaint();
+                })),
             )
             .map_err(std::io::Error::other)?;
 
@@ -80,14 +92,17 @@ fn run() -> Result<(), String> {
                 Arc::clone(&visibility_for_app),
                 Arc::clone(&sink),
             )?;
-            Ok(Box::new(BlipApp::new(
-                visibility_for_app,
-                sink,
-                platform,
-                ui_store,
-                suppression,
-                Some(watcher_guard),
-            )))
+            Ok(Box::new(
+                BlipApp::new(
+                    visibility_for_app,
+                    sink,
+                    platform,
+                    ui_store,
+                    suppression,
+                    Some(watcher_guard),
+                )
+                .with_sync(sync_guard),
+            ))
         }),
     )
     .map_err(|err| format!("eframe runtime error: {err}"));

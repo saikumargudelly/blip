@@ -4,9 +4,9 @@
 
 **Blocked by:** 03: Bounded 200-Item SQLite History Store and Secure OS Clipboard Watchers, 04: Keyboard-Driven `nucleo-matcher` Fuzzy Picker UI and 5-Stage Paste Simulation Pipeline
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `mdns-sd` advertises and browses `_blip-sync._tcp.local.` link-local peers on the background `tokio` runtime.
-- [ ] `/pair` and `/pair <peer> <pin>` commands complete a `spake2` PIN handshake (`5s` timeout) to authenticate and persist mutual `ed25519-dalek` public keys in SQLite (`trusted_peers`).
-- [ ] Paired peers exchange local clipboard entries over `snow` `Noise_XX` TCP streams (`5s` I/O timeouts, `1 MiB` max payload), verifying peer static identity against trusted `ed25519` keys.
-- [ ] Incoming entries are ignored when their hash matches the current top of the SQLite history stack and are persisted with `origin = 'remote'` so they are never re-broadcast to peers.
+- [x] `mdns-sd` advertises and browses `_blip-sync._tcp.local.` link-local peers on the background `tokio` runtime.
+- [x] `/pair` and `/pair <peer> <pin>` commands complete a `spake2` PIN handshake (`5s` timeout) to authenticate and persist mutual `ed25519-dalek` public keys in SQLite (`trusted_peers`).
+- [x] Paired peers exchange local clipboard entries over `snow` `Noise_XX` TCP streams (`5s` I/O timeouts, `1 MiB` max payload), verifying peer static identity against trusted `ed25519` keys.
+- [x] Incoming entries are ignored when their hash matches the current top of the SQLite history stack and are persisted with `origin = 'remote'` so they are never re-broadcast to peers.

@@ -87,18 +87,20 @@ pub fn decode_bounded_utf16(units: &[u16]) -> Option<String> {
     }
 }
 
+pub type OnClipboardChange = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Shared ingestion seam invoked by OS watchers after passing OS security filters.
 pub struct ClipboardIngestor {
     store: ClipboardStore,
     suppression: Arc<SuppressionRegistry>,
-    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_change: Option<OnClipboardChange>,
 }
 
 impl ClipboardIngestor {
     pub fn new(
         store: ClipboardStore,
         suppression: Arc<SuppressionRegistry>,
-        on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_change: Option<OnClipboardChange>,
     ) -> Self {
         Self {
             store,
@@ -120,7 +122,7 @@ impl ClipboardIngestor {
             .insert_entry(text, now_epoch_ms(), EntryOrigin::Local)?;
         if outcome == InsertOutcome::Inserted {
             if let Some(ref cb) = self.on_change {
-                cb();
+                cb(text);
             }
             return Ok(true);
         }
@@ -141,7 +143,7 @@ impl WatcherGuard {
     pub fn start(
         db_path: std::path::PathBuf,
         suppression: Arc<SuppressionRegistry>,
-        on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_change: Option<OnClipboardChange>,
     ) -> Result<Self, String> {
         let store = ClipboardStore::open(&db_path)?;
         let ingestor = ClipboardIngestor::new(store, suppression, on_change);
@@ -235,7 +237,7 @@ mod tests {
         let ingestor = ClipboardIngestor::new(
             store,
             Arc::clone(&suppression),
-            Some(Arc::new(move || {
+            Some(Arc::new(move |_| {
                 woken_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             })),
         );

@@ -24,6 +24,14 @@ impl EntryOrigin {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedPeer {
+    pub peer_id: String,
+    pub display_name: String,
+    pub public_key: [u8; 32],
+    pub paired_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardEntry {
     pub id: i64,
     pub content_hash: String,
@@ -337,6 +345,43 @@ impl ClipboardStore {
                     .map_err(|_| "corrupt peer public_key length".to_owned())
             })
             .transpose()
+    }
+
+    pub fn list_trusted_peers(&self) -> Result<Vec<TrustedPeer>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT peer_id, display_name, public_key, paired_at_ms
+                 FROM trusted_peers
+                 ORDER BY paired_at_ms DESC",
+            )
+            .map_err(|e| format!("failed to prepare list_trusted_peers: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let pk_vec: Vec<u8> = r.get(2)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    pk_vec,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| format!("failed to query trusted peers: {e}"))?;
+        let mut peers = Vec::new();
+        for row in rows {
+            let (peer_id, display_name, pk_vec, paired_at_ms) =
+                row.map_err(|e| format!("failed to decode trusted peer: {e}"))?;
+            let public_key: [u8; 32] = pk_vec
+                .try_into()
+                .map_err(|_| "corrupt trusted peer public_key length".to_owned())?;
+            peers.push(TrustedPeer {
+                peer_id,
+                display_name,
+                public_key,
+                paired_at_ms,
+            });
+        }
+        Ok(peers)
     }
 
     pub fn pragma_journal_mode(&self) -> Result<String, String> {
