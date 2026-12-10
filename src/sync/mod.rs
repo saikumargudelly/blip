@@ -1130,6 +1130,11 @@ fn spawn_udp_beacon_task(
             local_id,
             local_name.replace('|', "")
         );
+        let beacon_ack = format!(
+            "BEACON_ACK|{}|{}|{tcp_port}",
+            local_id,
+            local_name.replace('|', "")
+        );
         let mut buf = [0u8; 512];
         let mut tick = tokio::time::interval(Duration::from_millis(1500));
 
@@ -1142,7 +1147,8 @@ fn spawn_udp_beacon_task(
                     let Ok((n, src)) = recv_res else { continue; };
                     let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue; };
                     let parts: Vec<&str> = text.split('|').collect();
-                    if parts.first() == Some(&"BEACON") && parts.len() >= 4 {
+                    let kind = parts.first().copied().unwrap_or("");
+                    if (kind == "BEACON" || kind == "BEACON_ACK") && parts.len() >= 4 {
                         let pid = parts[1];
                         if pid.is_empty() || pid == local_id {
                             continue;
@@ -1152,18 +1158,29 @@ fn spawn_udp_beacon_task(
                         if port == 0 {
                             continue;
                         }
-                        {
+                        let peer_addr = SocketAddr::new(src.ip(), port);
+                        let is_new = {
                             let mut guard = discovered.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.insert(pid.to_owned(), DiscoveredPeer {
-                                peer_id: pid.to_owned(),
-                                display_name: name.to_owned(),
-                                addr: SocketAddr::new(src.ip(), port),
-                            });
+                            let changed = guard
+                                .get(pid)
+                                .is_none_or(|p| p.addr != peer_addr || p.display_name != name);
+                            if changed {
+                                guard.insert(pid.to_owned(), DiscoveredPeer {
+                                    peer_id: pid.to_owned(),
+                                    display_name: name.to_owned(),
+                                    addr: peer_addr,
+                                });
+                            }
+                            changed
+                        };
+                        // Stateful firewall pinhole reply only on BEACON (never on BEACON_ACK) to prevent ping-pong storms.
+                        if kind == "BEACON" {
+                            let _ = sock.send_to(beacon_ack.as_bytes(), src).await;
                         }
-                        // Stateful firewall pinhole reply back to sender's exact SocketAddr.
-                        let _ = sock.send_to(beacon.as_bytes(), src).await;
-                        if let Some(ref wake) = on_ui_wake {
-                            wake();
+                        if is_new {
+                            if let Some(ref wake) = on_ui_wake {
+                                wake();
+                            }
                         }
                     } else if parts.first() == Some(&"CONNECT_REQ") && parts.len() >= 3 {
                         let Ok(port) = parts[1].trim().parse::<u16>() else { continue; };
