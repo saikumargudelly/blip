@@ -46,6 +46,11 @@ pub trait PlatformWindow: Send + Sync {
 
     /// Drops any recorded previous-foreground handle without activating it (e.g. on focus loss).
     fn clear_stored_foreground(&self) {}
+
+    /// Returns `true` when the OS compositor is providing a hardware-accelerated blur backdrop.
+    fn has_native_backdrop(&self) -> bool {
+        true
+    }
 }
 
 /// No-op `PlatformWindow` used in headless unit tests.

@@ -3,11 +3,12 @@ use std::time::{Duration, Instant};
 
 use objc2::ffi::object_setClass;
 use objc2::rc::Retained;
-use objc2::runtime::AnyClass;
-use objc2::{declare_class, mutability, ClassType, DeclaredClass};
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSEvent, NSPanel, NSScreen, NSStatusWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSColor, NSEvent, NSPanel, NSScreen, NSStatusWindowLevel, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -15,6 +16,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::{clamp_origin_to_work_area, PlatformWindow, WorkArea};
 
 const KEY_RESIGN_TIMEOUT: Duration = Duration::from_millis(100);
+const GLASS_CORNER_RADIUS: f64 = 12.0;
 
 declare_class!(
     /// Non-activating `NSPanel` subclass injected over `winit`'s `WinitWindow` so Blip
@@ -52,9 +54,9 @@ pub struct MacOsPlatformWindow {
 
 impl MacOsPlatformWindow {
     /// Extracts the underlying `NSWindow` from `cc.window_handle()`, mutates its Objective-C
-    /// class to `BlipPanel`, and configures non-activating floating panel attributes.
+    /// class to `BlipPanel`, and configures non-activating floating Liquid Glass attributes.
     pub fn install_from_creation_context(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
-        let _mtm = MainThreadMarker::new().ok_or_else(|| {
+        let mtm = MainThreadMarker::new().ok_or_else(|| {
             "MacOsPlatformWindow must be initialized on the main thread".to_owned()
         })?;
 
@@ -101,9 +103,9 @@ impl MacOsPlatformWindow {
         let panel: &NSPanel = unsafe { &*(win_ptr as *const NSPanel) };
         let style = panel.styleMask() | NSWindowStyleMask::NonactivatingPanel;
         panel.setStyleMask(style);
-        // SAFETY: `setCollectionBehavior`, `setLevel`, `setHidesOnDeactivate`, `setFloatingPanel`,
-        // and `setBecomesKeyOnlyIfNeeded` are standard AppKit `NSPanel` configuration selectors
-        // invoked on the main thread.
+        // SAFETY: Configure non-activating floating behavior, window transparency, and native
+        // `NSVisualEffectView` Popover blur strictly below `WinitView` so `winit`'s
+        // `WindowDelegate::view()` invariant (`contentView == WinitView`) remains intact.
         unsafe {
             panel.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -113,6 +115,34 @@ impl MacOsPlatformWindow {
             panel.setHidesOnDeactivate(false);
             panel.setFloatingPanel(true);
             panel.setBecomesKeyOnlyIfNeeded(false);
+            panel.setOpaque(false);
+            let clear = NSColor::clearColor();
+            panel.setBackgroundColor(Some(&clear));
+            panel.setHasShadow(true);
+
+            let effect_view = NSVisualEffectView::initWithFrame(
+                mtm.alloc::<NSVisualEffectView>(),
+                ns_view.bounds(),
+            );
+            effect_view.setMaterial(NSVisualEffectMaterial::Popover);
+            effect_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+            effect_view.setState(NSVisualEffectState::Active);
+            effect_view.setAutoresizingMask(
+                NSAutoresizingMaskOptions::NSViewWidthSizable
+                    | NSAutoresizingMaskOptions::NSViewHeightSizable,
+            );
+            effect_view.setWantsLayer(true);
+            let layer: Option<Retained<AnyObject>> = msg_send_id![&effect_view, layer];
+            if let Some(ref layer) = layer {
+                let _: () = msg_send![layer, setCornerRadius: GLASS_CORNER_RADIUS];
+                let _: () = msg_send![layer, setMasksToBounds: true];
+            }
+            ns_view.addSubview_positioned_relativeTo(
+                &effect_view,
+                NSWindowOrderingMode::NSWindowBelow,
+                None,
+            );
+            let _ = panel.makeFirstResponder(Some(ns_view));
         }
 
         Ok(Self {
@@ -146,6 +176,10 @@ impl PlatformWindow for MacOsPlatformWindow {
 
         // Resize synchronously on AppKit before `setFrameOrigin` so AppKit does not shift origin.
         panel.setContentSize(NSSize::new(w, h));
+        // SAFETY: Recalculates window shadow after resizing from `1x1` idle size.
+        unsafe {
+            panel.invalidateShadow();
+        }
 
         // SAFETY: `NSEvent::mouseLocation()` returns global Cocoa screen coordinates (bottom-left origin).
         let cursor = unsafe { NSEvent::mouseLocation() };

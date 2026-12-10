@@ -2,10 +2,15 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
     SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
@@ -15,17 +20,57 @@ use super::{clamp_origin_to_work_area, PlatformWindow, WorkArea};
 
 const FOCUS_RESTORE_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// Windows focus record-and-restore controller for `HWND`-backed `eframe` windows.
+/// Windows focus record-and-restore controller for `HWND`-backed `eframe` windows
+/// with Windows 11 DWM Acrylic & rounded corners.
 pub struct WindowsPlatformWindow {
     own_hwnd: isize,
     stored_foreground: Mutex<Option<isize>>,
+    native_backdrop: bool,
 }
 
 impl WindowsPlatformWindow {
     pub fn new(own_hwnd: isize) -> Self {
+        let native_backdrop = Self::apply_dwm_acrylic(own_hwnd);
         Self {
             own_hwnd,
             stored_foreground: Mutex::new(None),
+            native_backdrop,
+        }
+    }
+
+    fn apply_dwm_acrylic(own_hwnd: isize) -> bool {
+        if own_hwnd == 0 {
+            return false;
+        }
+        let hwnd = HWND(own_hwnd);
+        // SAFETY: `hwnd` is the live `eframe` root window; extending margins (-1) enables
+        // Windows 11 `DWMSBT_TRANSIENTWINDOW` Acrylic and `DWMWCP_ROUND` corners cleanly,
+        // falling back to `false` on Windows 10 where `DWMWA_SYSTEMBACKDROP_TYPE` is unsupported.
+        unsafe {
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+            let corner_pref = DWMWCP_ROUND.0;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner_pref).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            );
+
+            let backdrop_type = DWMSBT_TRANSIENTWINDOW.0;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw const backdrop_type).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            )
+            .is_ok()
         }
     }
 
@@ -76,6 +121,10 @@ impl WindowsPlatformWindow {
 }
 
 impl PlatformWindow for WindowsPlatformWindow {
+    fn has_native_backdrop(&self) -> bool {
+        self.native_backdrop
+    }
+
     fn show_near_cursor(&self, panel_width: f32, panel_height: f32, pixels_per_point: f32) {
         if self.own_hwnd == 0 {
             return;
@@ -102,7 +151,6 @@ impl PlatformWindow for WindowsPlatformWindow {
                         max_x: f64::from(mi.rcWork.right),
                         max_y: f64::from(mi.rcWork.bottom),
                     };
-                    // Convert cursor to logical, clamp in logical or physical uniformly, and apply via SetWindowPos.
                     let logical_pt_x = f64::from(pt.x) / scale;
                     let logical_pt_y = f64::from(pt.y) / scale;
                     let logical_area = WorkArea {

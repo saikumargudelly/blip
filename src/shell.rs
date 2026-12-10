@@ -1,6 +1,6 @@
 use std::sync::{atomic::AtomicBool, Arc};
 
-use crate::db::ClipboardStore;
+use crate::db::{now_epoch_ms, ClipboardStore};
 use crate::hotkey::{UiCommandSink, VisibilityState};
 use crate::paste::spawn_paste_background;
 use crate::picker::PickerState;
@@ -13,15 +13,68 @@ pub const PANEL_HEIGHT: f32 = 360.0;
 const HIDDEN_IDLE_SIZE: [f32; 2] = [1.0, 1.0];
 const OFFSCREEN_IDLE_POS: [f32; 2] = [-10_000.0, -10_000.0];
 const SEARCH_INPUT_ID: &str = "blip_search_input";
+const GLASS_CORNER_RADIUS: f32 = 12.0;
+const ROW_CORNER_RADIUS: f32 = 6.0;
+const FOOTER_HEIGHT: f32 = 22.0;
 
 pub type PasteLauncher = Box<dyn Fn(String, Arc<AtomicBool>) + Send + Sync>;
 
-/// Builds Blip's `eframe::NativeOptions` enforcing the `glow` renderer, hidden borderless
-/// always-on-top tool-window geometry, and macOS `Accessory` activation policy.
+/// Returns the outer Liquid Glass `egui::Frame` for `CentralPanel`.
+pub fn glass_panel_frame(dark_mode: bool, has_native_backdrop: bool) -> egui::Frame {
+    let fill = if has_native_backdrop {
+        egui::Color32::TRANSPARENT
+    } else if dark_mode {
+        egui::Color32::from_rgba_unmultiplied(20, 22, 28, 224)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(245, 246, 250, 232)
+    };
+    let rim = if dark_mode {
+        egui::Color32::from_white_alpha(30)
+    } else {
+        egui::Color32::from_black_alpha(32)
+    };
+    egui::Frame {
+        fill,
+        stroke: egui::Stroke::new(1.0_f32, rim),
+        rounding: egui::Rounding::same(GLASS_CORNER_RADIUS),
+        inner_margin: egui::Margin::same(12.0),
+        ..Default::default()
+    }
+}
+
+/// Returns the frosted highlight fill for a picker list row, keeping keyboard selection
+/// visually distinct from passive mouse hover.
+pub fn glass_row_fill(dark_mode: bool, is_selected: bool, is_hovered: bool) -> egui::Color32 {
+    match (dark_mode, is_selected, is_hovered) {
+        (true, true, _) => egui::Color32::from_white_alpha(25),
+        (true, false, true) => egui::Color32::from_white_alpha(12),
+        (false, true, _) => egui::Color32::from_black_alpha(25),
+        (false, false, true) => egui::Color32::from_black_alpha(12),
+        (_, false, false) => egui::Color32::TRANSPARENT,
+    }
+}
+
+/// Formats relative elapsed time since `copied_at_ms`, safely saturating on clock skew.
+pub fn format_relative_age(now_ms: i64, copied_at_ms: i64) -> String {
+    let elapsed_secs = now_ms.saturating_sub(copied_at_ms).max(0) / 1000;
+    if elapsed_secs < 60 {
+        "now".to_owned()
+    } else if elapsed_secs < 3600 {
+        format!("{}m", elapsed_secs / 60)
+    } else if elapsed_secs < 86_400 {
+        format!("{}h", elapsed_secs / 3600)
+    } else {
+        format!("{}d", elapsed_secs / 86_400)
+    }
+}
+
+/// Builds Blip's `eframe::NativeOptions` enforcing the `glow` renderer, transparent
+/// hidden borderless always-on-top tool-window geometry, and macOS `Accessory` policy.
 pub fn build_native_options() -> eframe::NativeOptions {
     let viewport = egui::ViewportBuilder::default()
         .with_title("Blip")
         .with_visible(false)
+        .with_transparent(true)
         .with_decorations(false)
         .with_active(true)
         .with_taskbar(false)
@@ -275,38 +328,165 @@ impl BlipApp {
         }
 
         let search_id = egui::Id::new(SEARCH_INPUT_ID);
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .id(search_id)
-                    .hint_text("Filter history or /pair, /peers…")
-                    .desired_width(f32::INFINITY),
-            );
-            if response.changed() {
-                self.picker.refilter(&self.query);
-            }
-            if !response.has_focus() || has_text_input {
-                ui.memory_mut(|m| m.request_focus(search_id));
-            }
-            if let Some(ref banner) = self.status_banner {
-                ui.small(banner);
-            }
-            ui.separator();
+        let dark_mode = ctx.style().visuals.dark_mode;
+        let has_native_backdrop = self.platform.has_native_backdrop();
+        let panel_frame = glass_panel_frame(dark_mode, has_native_backdrop);
+        let text_primary = if dark_mode {
+            egui::Color32::from_white_alpha(238)
+        } else {
+            egui::Color32::from_black_alpha(230)
+        };
+        let text_muted = if dark_mode {
+            egui::Color32::from_white_alpha(135)
+        } else {
+            egui::Color32::from_black_alpha(130)
+        };
+        let pill_bg = if dark_mode {
+            egui::Color32::from_white_alpha(14)
+        } else {
+            egui::Color32::from_black_alpha(12)
+        };
+        let pill_stroke = if dark_mode {
+            egui::Color32::from_white_alpha(24)
+        } else {
+            egui::Color32::from_black_alpha(22)
+        };
 
-            let selected_idx = self.picker.selected_index();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
+        egui::CentralPanel::default()
+            .frame(panel_frame)
+            .show(ctx, |ui| {
+                egui::Frame {
+                    fill: pill_bg,
+                    stroke: egui::Stroke::new(1.0_f32, pill_stroke),
+                    rounding: egui::Rounding::same(8.0),
+                    inner_margin: egui::Margin::symmetric(10.0, 7.0),
+                    ..Default::default()
+                }
                 .show(ui, |ui| {
-                    for (row_idx, entry) in self.picker.filtered_entries() {
-                        let is_selected = row_idx == selected_idx;
-                        let preview = single_line_preview(&entry.content, 80);
-                        let row = ui.selectable_label(is_selected, preview);
-                        if is_selected {
-                            row.scroll_to_me(Some(egui::Align::Center));
-                        }
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.query)
+                            .id(search_id)
+                            .frame(false)
+                            .text_color(text_primary)
+                            .hint_text("Search history or /pair, /peers…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if response.changed() {
+                        self.picker.refilter(&self.query);
+                    }
+                    if !response.has_focus() || has_text_input {
+                        ui.memory_mut(|m| m.request_focus(search_id));
                     }
                 });
-        });
+
+                if let Some(ref banner) = self.status_banner {
+                    ui.add_space(6.0);
+                    egui::Frame {
+                        fill: glass_row_fill(dark_mode, true, false),
+                        stroke: egui::Stroke::new(1.0_f32, pill_stroke),
+                        rounding: egui::Rounding::same(ROW_CORNER_RADIUS),
+                        inner_margin: egui::Margin::symmetric(8.0, 5.0),
+                        ..Default::default()
+                    }
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(banner).small().color(text_primary));
+                    });
+                }
+
+                ui.add_space(6.0);
+                let now_ms = now_epoch_ms();
+                let selected_idx = self.picker.selected_index();
+                let list_height = (ui.available_height() - FOOTER_HEIGHT - 4.0).max(40.0);
+
+                egui::ScrollArea::vertical()
+                    .max_height(list_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (row_idx, entry) in self.picker.filtered_entries() {
+                            let is_selected = row_idx == selected_idx;
+                            let preview = single_line_preview(&entry.content, 72);
+                            let age = format_relative_age(now_ms, entry.copied_at_ms);
+                            let is_remote = entry.origin == "remote";
+
+                            let row_id = ui.make_persistent_id(entry.id);
+                            let row_rect = egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                egui::vec2(ui.available_width(), 28.0),
+                            );
+                            let hovered = ui.rect_contains_pointer(row_rect);
+                            let fill = glass_row_fill(dark_mode, is_selected, hovered);
+                            let row_stroke = if is_selected {
+                                egui::Stroke::new(1.0_f32, pill_stroke)
+                            } else {
+                                egui::Stroke::NONE
+                            };
+
+                            let resp = egui::Frame {
+                                fill,
+                                stroke: row_stroke,
+                                rounding: egui::Rounding::same(ROW_CORNER_RADIUS),
+                                inner_margin: egui::Margin::symmetric(8.0, 5.0),
+                                ..Default::default()
+                            }
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&age).small().color(text_muted),
+                                            );
+                                            if is_remote {
+                                                egui::Frame {
+                                                    fill: pill_bg,
+                                                    stroke: egui::Stroke::new(1.0_f32, pill_stroke),
+                                                    rounding: egui::Rounding::same(4.0),
+                                                    inner_margin: egui::Margin::symmetric(5.0, 1.0),
+                                                    ..Default::default()
+                                                }
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("LAN")
+                                                            .small()
+                                                            .color(text_primary),
+                                                    );
+                                                });
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&preview)
+                                                                .color(text_primary),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                            })
+                            .response;
+
+                            let _ = row_id;
+                            if is_selected {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                        }
+                    });
+
+                ui.add_space(4.0);
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    #[cfg(target_os = "macos")]
+                    let legend = "↑↓ select  ·  ↵ paste  ·  ⌘⌫ delete  ·  esc close";
+                    #[cfg(not(target_os = "macos"))]
+                    let legend = "↑↓ select  ·  ↵ paste  ·  Ctrl+Del delete  ·  esc close";
+                    ui.label(egui::RichText::new(legend).small().color(text_muted));
+                });
+            });
     }
 
     fn handle_slash_command(&mut self, cmd: SlashCommand) {
@@ -364,6 +544,10 @@ fn single_line_preview(text: &str, max_chars: usize) -> String {
 }
 
 impl eframe::App for BlipApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.step_ui(ctx);
     }
@@ -443,6 +627,7 @@ mod tests {
         let opts = build_native_options();
         assert_eq!(opts.renderer, eframe::Renderer::Glow);
         assert_eq!(opts.viewport.visible, Some(false));
+        assert_eq!(opts.viewport.transparent, Some(true));
         assert_eq!(opts.viewport.decorations, Some(false));
         assert_eq!(opts.viewport.active, Some(true));
         assert_eq!(opts.viewport.taskbar, Some(false));
@@ -677,5 +862,30 @@ mod tests {
 
         assert!(!visibility.is_visible());
         assert!(pasted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn liquid_glass_frame_clear_color_and_relative_age_match_spec() {
+        let frame = glass_panel_frame(true, true);
+        assert_eq!(frame.fill, egui::Color32::TRANSPARENT);
+        assert_eq!(frame.rounding, egui::Rounding::same(12.0));
+        assert_eq!(frame.inner_margin, egui::Margin::same(12.0));
+        assert_eq!(
+            frame.stroke,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(30))
+        );
+
+        assert_eq!(
+            glass_row_fill(true, true, false),
+            egui::Color32::from_white_alpha(25)
+        );
+        assert_eq!(
+            glass_row_fill(false, true, false),
+            egui::Color32::from_black_alpha(25)
+        );
+        assert_eq!(format_relative_age(10_000, 10_000), "now");
+        assert_eq!(format_relative_age(10_000, 20_000), "now");
+        assert_eq!(format_relative_age(130_000, 10_000), "2m");
+        assert_eq!(format_relative_age(7_210_000, 10_000), "2h");
     }
 }
