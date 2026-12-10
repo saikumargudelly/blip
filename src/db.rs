@@ -5,6 +5,8 @@ use blake2::{Blake2s256, Digest};
 use rusqlite::{params, Connection};
 
 pub const MAX_ENTRY_BYTES: usize = 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_IMAGE_BUDGET_BYTES: usize = 100 * 1024 * 1024;
 pub const MAX_HISTORY_ITEMS: usize = 200;
 pub type IdentityKeypair = ([u8; 32], [u8; 32]);
 
@@ -92,6 +94,9 @@ pub struct ClipboardEntry {
     pub copied_at_ms: i64,
     pub origin: String,
     pub source_device: Option<String>,
+    pub is_image: bool,
+    pub image_width: u32,
+    pub image_height: u32,
 }
 
 /// Truncates a peer device display name to a concise 10-character badge label.
@@ -110,10 +115,10 @@ pub enum InsertOutcome {
     SkippedTooLarge,
 }
 
-/// Computes the deterministic BLAKE2s-256 hex digest of clipboard text.
-pub fn hash_content(text: &str) -> String {
+/// Computes the deterministic BLAKE2s-256 hex digest of arbitrary bytes.
+pub fn hash_bytes(bytes: &[u8]) -> String {
     let mut hasher = Blake2s256::new();
-    hasher.update(text.as_bytes());
+    hasher.update(bytes);
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -121,6 +126,11 @@ pub fn hash_content(text: &str) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Computes the deterministic BLAKE2s-256 hex digest of clipboard text.
+pub fn hash_content(text: &str) -> String {
+    hash_bytes(text.as_bytes())
 }
 
 /// Returns current UNIX epoch milliseconds.
@@ -187,8 +197,17 @@ impl ClipboardStore {
     }
 
     fn init_connection(conn: Connection) -> Result<Self, String> {
+        let auto_vacuum: i64 = conn
+            .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if auto_vacuum != 2 {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                .map_err(|e| format!("failed to enable incremental auto_vacuum: {e}"))?;
+        }
+
         conn.execute_batch(
             "
+            PRAGMA foreign_keys = ON;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 2000;
@@ -237,6 +256,14 @@ impl ClipboardStore {
             CREATE TABLE IF NOT EXISTS config (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS entry_images (
+                entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                blob BLOB NOT NULL,
+                thumb BLOB NOT NULL,
+                w INTEGER NOT NULL,
+                h INTEGER NOT NULL
             );
             ",
         )
@@ -305,15 +332,19 @@ impl ClipboardStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, content_hash, content, copied_at_ms, origin, source_device
-                 FROM entries
-                 ORDER BY copied_at_ms DESC, seq DESC, id DESC
+                "SELECT e.id, e.content_hash, e.content, e.copied_at_ms, e.origin, e.source_device,
+                        ei.entry_id IS NOT NULL AS is_image, COALESCE(ei.w, 0), COALESCE(ei.h, 0)
+                 FROM entries e
+                 LEFT JOIN entry_images ei ON ei.entry_id = e.id
+                 ORDER BY e.copied_at_ms DESC, e.seq DESC, e.id DESC
                  LIMIT ?1",
             )
             .map_err(|e| format!("failed to prepare list_recent: {e}"))?;
 
         let rows = stmt
             .query_map(params![limit as i64], |r| {
+                let w: i64 = r.get(7)?;
+                let h: i64 = r.get(8)?;
                 Ok(ClipboardEntry {
                     id: r.get(0)?,
                     content_hash: r.get(1)?,
@@ -321,6 +352,9 @@ impl ClipboardStore {
                     copied_at_ms: r.get(3)?,
                     origin: r.get(4)?,
                     source_device: r.get(5)?,
+                    is_image: r.get(6)?,
+                    image_width: w.max(0) as u32,
+                    image_height: h.max(0) as u32,
                 })
             })
             .map_err(|e| format!("failed to query list_recent: {e}"))?;
@@ -346,6 +380,145 @@ impl ClipboardStore {
             .map_err(|e| format!("failed to query top_hash: {e}"))
     }
 
+    pub fn has_hash(&self, content_hash: &str) -> Result<bool, String> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE content_hash = ?1",
+                params![content_hash],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to check hash: {e}"))?;
+        Ok(count > 0)
+    }
+
+    pub fn insert_image_entry(
+        &self,
+        content_hash: &str,
+        png_blob: &[u8],
+        thumb_blob: &[u8],
+        width: u32,
+        height: u32,
+        copied_at_ms: i64,
+    ) -> Result<InsertOutcome, String> {
+        if png_blob.is_empty() || thumb_blob.is_empty() {
+            return Ok(InsertOutcome::SkippedEmpty);
+        }
+        if png_blob.len() > MAX_IMAGE_BYTES {
+            return Ok(InsertOutcome::SkippedTooLarge);
+        }
+
+        let seq: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM entries", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| format!("failed to compute next seq: {e}"))?;
+
+        self.conn
+            .execute(
+                "INSERT INTO entries (content_hash, content, copied_at_ms, seq, origin, source_device)
+                 VALUES (?1, '[Image]', ?2, ?3, 'local', NULL)
+                 ON CONFLICT(content_hash) DO UPDATE SET
+                     copied_at_ms = excluded.copied_at_ms,
+                     seq = excluded.seq",
+                params![content_hash, copied_at_ms, seq],
+            )
+            .map_err(|e| format!("failed to upsert image entry: {e}"))?;
+
+        let entry_id: i64 = self
+            .conn
+            .query_row(
+                "SELECT id FROM entries WHERE content_hash = ?1",
+                params![content_hash],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to fetch image entry id: {e}"))?;
+
+        self.conn
+            .execute(
+                "INSERT INTO entry_images (entry_id, blob, thumb, w, h)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(entry_id) DO UPDATE SET
+                     blob = excluded.blob,
+                     thumb = excluded.thumb,
+                     w = excluded.w,
+                     h = excluded.h",
+                params![entry_id, png_blob, thumb_blob, width as i64, height as i64],
+            )
+            .map_err(|e| format!("failed to upsert entry_images: {e}"))?;
+
+        self.enforce_image_budget(entry_id)?;
+        Ok(InsertOutcome::Inserted)
+    }
+
+    fn enforce_image_budget(&self, keep_entry_id: i64) -> Result<(), String> {
+        let mut evicted = false;
+        loop {
+            let total: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(SUM(LENGTH(blob)), 0) FROM entry_images",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("failed to sum image budget: {e}"))?;
+            if (total as usize) <= MAX_IMAGE_BUDGET_BYTES {
+                break;
+            }
+            use rusqlite::OptionalExtension as _;
+            let oldest: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT e.id
+                     FROM entries e
+                     INNER JOIN entry_images ei ON ei.entry_id = e.id
+                     WHERE e.id != ?1
+                     ORDER BY e.copied_at_ms ASC, e.seq ASC, e.id ASC
+                     LIMIT 1",
+                    params![keep_entry_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("failed to find oldest image: {e}"))?;
+            let Some(victim_id) = oldest else {
+                break;
+            };
+            self.conn
+                .execute("DELETE FROM entries WHERE id = ?1", params![victim_id])
+                .map_err(|e| format!("failed to evict oldest image: {e}"))?;
+            evicted = true;
+        }
+        if evicted {
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+        }
+        Ok(())
+    }
+
+    pub fn get_image_thumb(&self, entry_id: i64) -> Result<Option<Vec<u8>>, String> {
+        use rusqlite::OptionalExtension as _;
+        self.conn
+            .query_row(
+                "SELECT thumb FROM entry_images WHERE entry_id = ?1",
+                params![entry_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to load image thumb: {e}"))
+    }
+
+    pub fn get_image_blob(&self, entry_id: i64) -> Result<Option<Vec<u8>>, String> {
+        use rusqlite::OptionalExtension as _;
+        self.conn
+            .query_row(
+                "SELECT blob FROM entry_images WHERE entry_id = ?1",
+                params![entry_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to load image blob: {e}"))
+    }
+
     pub fn count(&self) -> Result<usize, String> {
         let n: i64 = self
             .conn
@@ -367,6 +540,7 @@ impl ClipboardStore {
         self.conn
             .execute("DELETE FROM entries", [])
             .map_err(|e| format!("clear_all failed: {e}"))?;
+        let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
         Ok(())
     }
 
@@ -833,5 +1007,76 @@ mod tests {
         assert_eq!(items[0].source_device.as_deref(), Some("WorkMacBoo"));
         assert_eq!(items[1].content, "legacy-local");
         assert_eq!(items[1].source_device, None);
+    }
+
+    #[test]
+    fn image_entries_enforce_5mib_cap_cascade_delete_and_100mib_budget() {
+        let store = ClipboardStore::open_in_memory().unwrap();
+        let fk: i64 = store
+            .conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+
+        let too_large = vec![0x89u8; MAX_IMAGE_BYTES + 1];
+        assert_eq!(
+            store
+                .insert_image_entry("big", &too_large, b"thumb", 100, 100, 1000)
+                .unwrap(),
+            InsertOutcome::SkippedTooLarge
+        );
+
+        let blob = vec![1u8; 256];
+        let thumb = vec![2u8; 32];
+        assert_eq!(
+            store
+                .insert_image_entry("img1", &blob, &thumb, 1920, 1080, 1001)
+                .unwrap(),
+            InsertOutcome::Inserted
+        );
+
+        let items = store.list_recent(10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_image);
+        assert_eq!((items[0].image_width, items[0].image_height), (1920, 1080));
+        assert_eq!(
+            store.get_image_thumb(items[0].id).unwrap().as_deref(),
+            Some(thumb.as_slice())
+        );
+        assert_eq!(
+            store.get_image_blob(items[0].id).unwrap().as_deref(),
+            Some(blob.as_slice())
+        );
+
+        // Cascade delete: deleting from entries removes entry_images row.
+        store.clear_all().unwrap();
+        let img_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM entry_images", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(img_count, 0);
+
+        // 100 MiB total budget FIFO eviction (insert 21 * 5 MiB = 105 MiB -> oldest evicted).
+        let five_mib = vec![7u8; MAX_IMAGE_BYTES];
+        for i in 0..21 {
+            let hash = format!("img-{i}");
+            assert_eq!(
+                store
+                    .insert_image_entry(&hash, &five_mib, b"t", 10, 10, 2000 + i as i64)
+                    .unwrap(),
+                InsertOutcome::Inserted
+            );
+        }
+        let total_bytes: i64 = store
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(blob)), 0) FROM entry_images",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!((total_bytes as usize) <= MAX_IMAGE_BUDGET_BYTES);
+        assert!(!store.has_hash("img-0").unwrap());
+        assert!(store.has_hash("img-20").unwrap());
     }
 }

@@ -185,13 +185,35 @@ struct MacOsUiState {
     empty_label_ptr: usize,
     footer_sep_ptr: usize,
     pair_btn_ptr: usize,
+    thumb_cache: Vec<(i64, Retained<NSImage>)>,
     // Tabbed Settings refs
     settings: SettingsRefs,
     paired_peer_ids: Vec<String>,
     controller_ptr: usize,
 }
 
+const MAX_THUMB_CACHE: usize = 20;
+
 impl MacOsUiState {
+    fn get_or_load_thumb(&mut self, entry_id: i64) -> Option<Retained<NSImage>> {
+        if let Some(pos) = self.thumb_cache.iter().position(|(id, _)| *id == entry_id) {
+            let item = self.thumb_cache.remove(pos);
+            let cloned = item.1.clone();
+            self.thumb_cache.push(item);
+            return Some(cloned);
+        }
+        let thumb_bytes = self.store.get_image_thumb(entry_id).ok().flatten()?;
+        let ns_data = objc2_foundation::NSData::with_bytes(&thumb_bytes);
+        let img: Option<Retained<NSImage>> =
+            unsafe { msg_send_id![NSImage::alloc(), initWithData: &*ns_data] };
+        let img = img?;
+        if self.thumb_cache.len() >= MAX_THUMB_CACHE {
+            self.thumb_cache.remove(0);
+        }
+        self.thumb_cache.push((entry_id, img.clone()));
+        Some(img)
+    }
+
     fn active_panel_size(&self) -> (f64, f64) {
         if self.show_preferences {
             (
@@ -1145,11 +1167,60 @@ declare_class!(
 impl BlipAppKitController {
     fn build_row_view(&self, table_view: &NSTableView, row_idx: usize) -> Option<Retained<NSView>> {
         let mtm = MainThreadMarker::from(self);
-        let st = self.ivars().state.borrow();
-        let (_, entry) = st.picker.filtered_entries().nth(row_idx)?;
-        let is_expanded = st.hover_accordion && st.hovered_row == Some(row_idx);
-        let is_selected = st.picker.selected_index() == row_idx;
-        let is_pinned = st.pinned_hashes.contains(&entry.content_hash);
+        let (
+            entry_id,
+            _entry_hash,
+            entry_content,
+            entry_copied_at_ms,
+            entry_origin,
+            entry_source_device,
+            is_image,
+            image_width,
+            image_height,
+            is_expanded,
+            is_selected,
+            is_pinned,
+            controller_ptr,
+            thumb_img,
+        ) = {
+            let mut st = self.ivars().state.borrow_mut();
+            let is_expanded = st.hover_accordion && st.hovered_row == Some(row_idx);
+            let is_selected = st.picker.selected_index() == row_idx;
+            let controller_ptr = st.controller_ptr;
+            let (_, entry) = st.picker.filtered_entries().nth(row_idx)?;
+            let entry_id = entry.id;
+            let entry_hash = entry.content_hash.clone();
+            let entry_content = entry.content.clone();
+            let entry_copied_at_ms = entry.copied_at_ms;
+            let entry_origin = entry.origin.clone();
+            let entry_source_device = entry.source_device.clone();
+            let is_image = entry.is_image;
+            let image_width = entry.image_width;
+            let image_height = entry.image_height;
+            let is_pinned = st.pinned_hashes.contains(&entry_hash);
+            let thumb_img = if is_image {
+                st.get_or_load_thumb(entry_id)
+            } else {
+                None
+            };
+            (
+                entry_id,
+                entry_hash,
+                entry_content,
+                entry_copied_at_ms,
+                entry_origin,
+                entry_source_device,
+                is_image,
+                image_width,
+                image_height,
+                is_expanded,
+                is_selected,
+                is_pinned,
+                controller_ptr,
+                thumb_img,
+            )
+        };
+        let _ = entry_id;
         let width = table_view.bounds().size.width.max(280.0);
         let height = if is_expanded {
             EXPANDED_ROW_HEIGHT
@@ -1160,7 +1231,7 @@ impl BlipAppKitController {
             mtm,
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
             row_idx,
-            st.controller_ptr,
+            controller_ptr,
         );
         unsafe {
             cell.setWantsLayer(true);
@@ -1179,11 +1250,35 @@ impl BlipAppKitController {
             }
         }
 
-        let badge = classify_content(&entry.content);
+        let badge = classify_content(&entry_content);
         let mut left_x = 8.0_f64;
         let top_y = height - COMPACT_ROW_HEIGHT;
 
-        if let ContentBadge::Color(c) = badge {
+        if is_image {
+            if let Some(ref img) = thumb_img {
+                let thumb_view: Retained<NSImageView> = unsafe {
+                    msg_send_id![
+                        mtm.alloc::<NSImageView>(),
+                        initWithFrame: NSRect::new(
+                            NSPoint::new(left_x, top_y + 4.0),
+                            NSSize::new(20.0, 20.0),
+                        )
+                    ]
+                };
+                unsafe {
+                    thumb_view.setImage(Some(img));
+                    let _: () = msg_send![&thumb_view, setImageScaling: 3_usize];
+                    thumb_view.setWantsLayer(true);
+                    let t_layer: Option<Retained<AnyObject>> = msg_send_id![&thumb_view, layer];
+                    if let Some(layer) = t_layer {
+                        let _: () = msg_send![&layer, setCornerRadius: 4.0_f64];
+                        let _: () = msg_send![&layer, setMasksToBounds: true];
+                    }
+                    cell.addSubview(&thumb_view);
+                }
+            }
+            left_x += 26.0;
+        } else if let ContentBadge::Color(c) = badge {
             let swatch = unsafe {
                 NSView::initWithFrame(
                     mtm.alloc::<NSView>(),
@@ -1295,7 +1390,7 @@ impl BlipAppKitController {
             right_x -= 4.0;
         }
 
-        if !matches!(badge, ContentBadge::Plain | ContentBadge::Color(_)) {
+        if !is_image && !matches!(badge, ContentBadge::Plain | ContentBadge::Color(_)) {
             let tag_str = badge.label();
             let tag_w = (tag_str.chars().count() as f64 * 6.0 + 8.0).min(62.0);
             right_x -= tag_w;
@@ -1315,11 +1410,10 @@ impl BlipAppKitController {
             right_x -= 4.0;
         }
 
-        let dev_badge = entry
-            .source_device
+        let dev_badge = entry_source_device
             .as_deref()
             .filter(|s| !s.is_empty())
-            .or_else(|| (entry.origin == EntryOrigin::Remote.as_str()).then_some("LAN"));
+            .or_else(|| (entry_origin == EntryOrigin::Remote.as_str()).then_some("LAN"));
         if let Some(dev) = dev_badge {
             let pill_w = (dev.chars().count() as f64 * 6.5 + 10.0).min(68.0);
             right_x -= pill_w;
@@ -1342,12 +1436,19 @@ impl BlipAppKitController {
             right_x -= 4.0;
         }
 
-        let preview = single_line_preview(&entry.content, 64);
+        let preview_owned;
+        let preview: &str = if is_image {
+            preview_owned = format!("Image · {image_width}×{image_height} PNG");
+            &preview_owned
+        } else {
+            preview_owned = single_line_preview(&entry_content, 64).into_owned();
+            &preview_owned
+        };
         let preview_w = (right_x - left_x).max(40.0);
         let lbl_col = unsafe { NSColor::labelColor() };
         let preview_lbl = make_label(
             mtm,
-            &preview,
+            preview,
             NSRect::new(
                 NSPoint::new(left_x, top_y + 5.0),
                 NSSize::new(preview_w, 18.0),
@@ -1366,14 +1467,19 @@ impl BlipAppKitController {
         if is_expanded {
             let sec_col = unsafe { NSColor::secondaryLabelColor() };
             let ter_col = unsafe { NSColor::tertiaryLabelColor() };
+            let meta_label = if is_image {
+                format!("Image · {image_width}×{image_height}")
+            } else {
+                badge.label().to_owned()
+            };
             let badge_lbl = make_label(
                 mtm,
-                badge.label(),
-                NSRect::new(NSPoint::new(8.0, top_y - 20.0), NSSize::new(90.0, 15.0)),
+                &meta_label,
+                NSRect::new(NSPoint::new(8.0, top_y - 20.0), NSSize::new(140.0, 15.0)),
                 10.0,
                 &sec_col,
             );
-            let age = format_relative_age(now_epoch_ms(), entry.copied_at_ms);
+            let age = format_relative_age(now_epoch_ms(), entry_copied_at_ms);
             let age_lbl = make_label(
                 mtm,
                 &age,
@@ -1391,24 +1497,45 @@ impl BlipAppKitController {
                 cell.addSubview(&age_lbl);
             }
 
-            let body_lbl = make_label(
-                mtm,
-                &entry.content,
-                NSRect::new(
-                    NSPoint::new(8.0, 24.0),
-                    NSSize::new((width - 16.0).max(40.0), (top_y - 46.0).max(20.0)),
-                ),
-                11.5,
-                &sec_col,
-            );
-            unsafe {
-                body_lbl.setMaximumNumberOfLines(4);
-                body_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
-                if let Some(cell_obj) = body_lbl.cell() {
-                    cell_obj.setWraps(true);
-                    let _: () = msg_send![&cell_obj, setLineBreakMode: 4_usize];
+            if is_image {
+                if let Some(ref img) = thumb_img {
+                    let img_preview: Retained<NSImageView> = unsafe {
+                        msg_send_id![
+                            mtm.alloc::<NSImageView>(),
+                            initWithFrame: NSRect::new(
+                                NSPoint::new(8.0, 22.0),
+                                NSSize::new((width - 16.0).max(40.0), (top_y - 44.0).max(20.0)),
+                            )
+                        ]
+                    };
+                    unsafe {
+                        img_preview.setImage(Some(img));
+                        let _: () = msg_send![&img_preview, setImageScaling: 0_usize];
+                        img_preview
+                            .setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
+                        cell.addSubview(&img_preview);
+                    }
                 }
-                cell.addSubview(&body_lbl);
+            } else {
+                let body_lbl = make_label(
+                    mtm,
+                    &entry_content,
+                    NSRect::new(
+                        NSPoint::new(8.0, 24.0),
+                        NSSize::new((width - 16.0).max(40.0), (top_y - 46.0).max(20.0)),
+                    ),
+                    11.5,
+                    &sec_col,
+                );
+                unsafe {
+                    body_lbl.setMaximumNumberOfLines(4);
+                    body_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
+                    if let Some(cell_obj) = body_lbl.cell() {
+                        cell_obj.setWraps(true);
+                        let _: () = msg_send![&cell_obj, setLineBreakMode: 4_usize];
+                    }
+                    cell.addSubview(&body_lbl);
+                }
             }
 
             let paste_hint = make_label(
@@ -1620,6 +1747,7 @@ impl BlipAppKitController {
             }
             st.panel_visible = false;
             st.hovered_row = None;
+            st.thumb_cache.clear();
             st.visibility.dismiss();
             Arc::clone(&st.platform)
         };
@@ -1790,14 +1918,28 @@ impl BlipAppKitController {
                 st.picker.refilter("");
                 None
             } else {
-                let Some(payload) = st.picker.selected_entry().map(|e| e.content.clone()) else {
+                let Some((entry_id, is_image, payload)) = st
+                    .picker
+                    .selected_entry()
+                    .map(|e| (e.id, e.is_image, e.content.clone()))
+                else {
                     return;
                 };
+                let image_bytes = if is_image {
+                    st.store.get_image_blob(entry_id).ok().flatten()
+                } else {
+                    None
+                };
+                if is_image && image_bytes.is_none() {
+                    return;
+                }
                 st.panel_visible = false;
                 st.hovered_row = None;
+                st.thumb_cache.clear();
                 st.visibility.dismiss();
                 Some((
                     payload,
+                    image_bytes,
                     st.config.paste_automatically,
                     Arc::clone(&st.platform),
                     Arc::clone(&st.suppression),
@@ -1809,10 +1951,46 @@ impl BlipAppKitController {
             self.set_preferences_open(true);
             return;
         }
-        let Some((payload, paste_auto, platform, suppression, paste_in_flight)) = action else {
+        let Some((payload, image_bytes, paste_auto, platform, suppression, paste_in_flight)) =
+            action
+        else {
             MacOsUiState::reload_table_ui(&self.ivars().state);
             return;
         };
+
+        if let Some(png_bytes) = image_bytes {
+            suppression.suppress_bytes(&png_bytes);
+            let _ = platform.hide_and_restore_focus(true);
+            unsafe {
+                let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+                let next_count = pb.changeCount() + 1;
+                suppression.suppress_change_count(next_count);
+                pb.clearContents();
+                let ns_data = objc2_foundation::NSData::with_bytes(&png_bytes);
+                pb.setData_forType(Some(&ns_data), ns_string!("public.png"));
+                suppression.suppress_change_count(pb.changeCount());
+            }
+            if paste_auto && !paste_in_flight.swap(true, Ordering::AcqRel) {
+                struct NoopWriter;
+                impl ClipboardWriter for NoopWriter {
+                    fn write_text(&self, _text: &str) -> Result<(), String> {
+                        Ok(())
+                    }
+                }
+                std::thread::spawn(move || {
+                    let _ = crate::paste::run_stages_3_to_5(
+                        "",
+                        &NoopWriter,
+                        &crate::paste::OsModifierInspector,
+                        &crate::paste::EnigoKeyInjector,
+                        std::time::Duration::from_millis(200),
+                        std::time::Duration::from_millis(10),
+                    );
+                    paste_in_flight.store(false, Ordering::Release);
+                });
+            }
+            return;
+        }
         if !paste_auto {
             suppression.suppress_text(&payload);
             let _ = platform.hide_and_restore_focus(true);
@@ -2073,6 +2251,7 @@ pub fn build_native_appkit_ui(
         empty_label_ptr: 0,
         footer_sep_ptr: 0,
         pair_btn_ptr: 0,
+        thumb_cache: Vec::new(),
         settings: placeholder_refs,
         paired_peer_ids: Vec::new(),
         controller_ptr: 0,

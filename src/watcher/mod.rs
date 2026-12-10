@@ -25,6 +25,7 @@ pub const MACOS_CONCEALED_TYPES: [&str; 4] = [
 #[derive(Debug, Default)]
 pub struct SuppressionRegistry {
     tokens: RwLock<Vec<(String, Instant)>>,
+    change_counts: RwLock<Vec<(isize, Instant)>>,
 }
 
 impl SuppressionRegistry {
@@ -34,6 +35,31 @@ impl SuppressionRegistry {
 
     pub fn suppress_text(&self, text: &str) {
         self.suppress_hash_at(hash_content(text), Instant::now());
+    }
+
+    pub fn suppress_bytes(&self, bytes: &[u8]) {
+        self.suppress_hash_at(crate::db::hash_bytes(bytes), Instant::now());
+    }
+
+    pub fn suppress_change_count(&self, count: isize) {
+        let now = Instant::now();
+        let mut guard = self
+            .change_counts
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(_, ts)| now.saturating_duration_since(*ts) <= SUPPRESSION_TTL);
+        if guard.len() >= MAX_SUPPRESSION_TOKENS {
+            guard.remove(0);
+        }
+        guard.push((count, now));
+    }
+
+    pub fn is_change_count_suppressed(&self, count: isize) -> bool {
+        let now = Instant::now();
+        let guard = self.change_counts.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .any(|(c, ts)| *c == count && now.saturating_duration_since(*ts) <= SUPPRESSION_TTL)
     }
 
     pub fn suppress_hash_at(&self, content_hash: String, at: Instant) {
@@ -47,6 +73,10 @@ impl SuppressionRegistry {
 
     pub fn is_suppressed(&self, text: &str) -> bool {
         self.is_suppressed_at(&hash_content(text), Instant::now())
+    }
+
+    pub fn is_hash_suppressed(&self, content_hash: &str) -> bool {
+        self.is_suppressed_at(content_hash, Instant::now())
     }
 
     pub fn is_suppressed_at(&self, content_hash: &str, now: Instant) -> bool {
@@ -149,6 +179,39 @@ impl ClipboardIngestor {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub fn is_hash_suppressed_or_known(&self, content_hash: &str) -> bool {
+        self.suppression.is_hash_suppressed(content_hash)
+            || self.store.has_hash(content_hash).unwrap_or(false)
+    }
+
+    pub fn is_change_count_suppressed(&self, count: isize) -> bool {
+        self.suppression.is_change_count_suppressed(count)
+    }
+
+    /// Processes a newly observed image clipboard item, returning `Ok(true)` if persisted.
+    /// Image clips remain local-only in this phase (not broadcast to LAN sync).
+    pub fn ingest_image(
+        &self,
+        content_hash: &str,
+        png_blob: &[u8],
+        thumb_blob: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<bool, String> {
+        if self.suppression.is_hash_suppressed(content_hash) {
+            return Ok(false);
+        }
+        let outcome = self.store.insert_image_entry(
+            content_hash,
+            png_blob,
+            thumb_blob,
+            width,
+            height,
+            now_epoch_ms(),
+        )?;
+        Ok(outcome == InsertOutcome::Inserted)
     }
 }
 

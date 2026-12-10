@@ -77,6 +77,7 @@ impl PickerState {
             return;
         }
 
+        let needle_lower = trimmed.to_lowercase();
         match self.search_mode {
             SearchMode::Fuzzy => {
                 let matcher = self
@@ -88,6 +89,9 @@ impl PickerState {
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, entry)| {
+                        if entry.is_image {
+                            return image_matches_query(entry, &needle_lower).then_some((1, idx));
+                        }
                         self.utf32_buf.clear();
                         let haystack = Utf32Str::new(&entry.content, &mut self.utf32_buf);
                         pattern.score(haystack, matcher).map(|score| (score, idx))
@@ -100,17 +104,25 @@ impl PickerState {
                     .extend(scored.into_iter().map(|(_, idx)| idx));
             }
             SearchMode::Exact => {
-                let needle = trimmed.to_lowercase();
                 for (idx, entry) in self.entries.iter().enumerate() {
-                    if entry.content.to_lowercase().contains(&needle) {
+                    let matched = if entry.is_image {
+                        image_matches_query(entry, &needle_lower)
+                    } else {
+                        entry.content.to_lowercase().contains(&needle_lower)
+                    };
+                    if matched {
                         self.filtered_indices.push(idx);
                     }
                 }
             }
             SearchMode::StartsWith => {
-                let needle = trimmed.to_lowercase();
                 for (idx, entry) in self.entries.iter().enumerate() {
-                    if entry.content.to_lowercase().starts_with(&needle) {
+                    let matched = if entry.is_image {
+                        image_matches_query(entry, &needle_lower)
+                    } else {
+                        entry.content.to_lowercase().starts_with(&needle_lower)
+                    };
+                    if matched {
                         self.filtered_indices.push(idx);
                     }
                 }
@@ -179,6 +191,15 @@ impl PickerState {
     }
 }
 
+fn image_matches_query(entry: &ClipboardEntry, needle_lower: &str) -> bool {
+    let ascii_dims = format!("{}x{}", entry.image_width, entry.image_height);
+    let unicode_dims = format!("{}×{}", entry.image_width, entry.image_height);
+    "image".contains(needle_lower)
+        || "png".contains(needle_lower)
+        || ascii_dims.contains(needle_lower)
+        || unicode_dims.contains(needle_lower)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,7 +213,32 @@ mod tests {
             copied_at_ms,
             origin: "local".to_owned(),
             source_device: None,
+            is_image: false,
+            image_width: 0,
+            image_height: 0,
         }
+    }
+
+    #[test]
+    fn image_entries_filter_by_keyword_and_dimensions() {
+        let mut picker = PickerState::new();
+        let mut img = make_entry(1, "[Image]", 200);
+        img.is_image = true;
+        img.image_width = 1920;
+        img.image_height = 1080;
+        let txt = make_entry(2, "hello world", 100);
+        picker.set_entries_for_test(vec![img, txt], "");
+        assert_eq!(picker.filtered_len(), 2);
+
+        for q in ["image", "PNG", "1920x1080", "1920×1080"] {
+            picker.refilter(q);
+            assert_eq!(picker.filtered_len(), 1, "query '{q}' should match image");
+            assert!(picker.filtered_entries().next().unwrap().1.is_image);
+        }
+
+        picker.refilter("hello");
+        assert_eq!(picker.filtered_len(), 1);
+        assert!(!picker.filtered_entries().next().unwrap().1.is_image);
     }
 
     #[test]
