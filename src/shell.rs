@@ -1056,12 +1056,24 @@ impl BlipApp {
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.add_space(8.0);
-                                let status_text = if active_peers == 1 {
-                                    "🟢 1 Peer".to_owned()
-                                } else if active_peers > 1 {
-                                    format!("🟢 {active_peers} Peers")
+                                let (dot_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(8.0, 8.0),
+                                    egui::Sense::hover(),
+                                );
+                                let dot_color = if active_peers > 0 {
+                                    egui::Color32::from_rgb(74, 222, 128)
                                 } else {
-                                    "⚪ Local Only".to_owned()
+                                    hint_color
+                                };
+                                ui.painter()
+                                    .circle_filled(dot_rect.center(), 3.5, dot_color);
+                                ui.add_space(5.0);
+                                let status_text = if active_peers == 1 {
+                                    "1 Peer".to_owned()
+                                } else if active_peers > 1 {
+                                    format!("{active_peers} Peers")
+                                } else {
+                                    "Local Only".to_owned()
                                 };
                                 ui.label(
                                     egui::RichText::new(status_text)

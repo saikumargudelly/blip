@@ -13,9 +13,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindow, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE,
+    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_CAPTION, WS_SYSMENU,
 };
 
 use super::{clamp_origin_to_work_area, PlatformWindow, WorkArea};
@@ -57,6 +58,23 @@ impl WindowsPlatformWindow {
             return false;
         }
         let hwnd = HWND(own_hwnd);
+        // Strip WS_CAPTION / WS_SYSMENU so Windows never paints an OS title bar over our custom header.
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let clean = style & !((WS_CAPTION.0 | WS_SYSMENU.0) as i32);
+            if clean != style {
+                SetWindowLongW(hwnd, GWL_STYLE, clean);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
         // SAFETY: `hwnd` is the live `eframe` root window; extending margins (-1) enables
         // Windows 11 `DWMSBT_TRANSIENTWINDOW` Acrylic and `DWMWCP_ROUND` corners cleanly,
         // falling back to `false` on Windows 10 where `DWMWA_SYSTEMBACKDROP_TYPE` is unsupported.
