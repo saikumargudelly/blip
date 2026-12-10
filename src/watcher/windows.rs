@@ -165,7 +165,7 @@ unsafe fn with_locked_clipboard_bytes<T>(
         return None;
     }
     let handle = GetClipboardData(format).ok()?;
-    let hmem = HGLOBAL(handle.0);
+    let hmem = HGLOBAL(handle.0 as *mut core::ffi::c_void);
     if hmem.0.is_null() {
         return None;
     }
