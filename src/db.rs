@@ -91,6 +91,16 @@ pub struct ClipboardEntry {
     pub content: String,
     pub copied_at_ms: i64,
     pub origin: String,
+    pub source_device: Option<String>,
+}
+
+/// Truncates a peer device display name to a concise 10-character badge label.
+pub fn format_short_device_label(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "LAN".to_owned();
+    }
+    trimmed.chars().take(10).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,7 +199,8 @@ impl ClipboardStore {
                 content TEXT NOT NULL,
                 copied_at_ms INTEGER NOT NULL,
                 seq INTEGER NOT NULL DEFAULT 0,
-                origin TEXT NOT NULL DEFAULT 'local'
+                origin TEXT NOT NULL DEFAULT 'local',
+                source_device TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_entries_order
@@ -231,6 +242,13 @@ impl ClipboardStore {
         )
         .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
 
+        if let Err(err) = conn.execute("ALTER TABLE entries ADD COLUMN source_device TEXT", []) {
+            let msg = err.to_string();
+            if !msg.contains("duplicate column name") {
+                return Err(format!("failed to migrate entries.source_device: {msg}"));
+            }
+        }
+
         Ok(Self { conn })
     }
 
@@ -239,6 +257,16 @@ impl ClipboardStore {
         content: &str,
         copied_at_ms: i64,
         origin: EntryOrigin,
+    ) -> Result<InsertOutcome, String> {
+        self.insert_entry_from(content, copied_at_ms, origin, None)
+    }
+
+    pub fn insert_entry_from(
+        &self,
+        content: &str,
+        copied_at_ms: i64,
+        origin: EntryOrigin,
+        source_device: Option<&str>,
     ) -> Result<InsertOutcome, String> {
         if content.is_empty() {
             return Ok(InsertOutcome::SkippedEmpty);
@@ -255,15 +283,18 @@ impl ClipboardStore {
             })
             .map_err(|e| format!("failed to compute next seq: {e}"))?;
 
+        let device_label = source_device.map(format_short_device_label);
+
         self.conn
             .execute(
-                "INSERT INTO entries (content_hash, content, copied_at_ms, seq, origin)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO entries (content_hash, content, copied_at_ms, seq, origin, source_device)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(content_hash) DO UPDATE SET
                      copied_at_ms = excluded.copied_at_ms,
                      seq = excluded.seq,
-                     origin = excluded.origin",
-                params![hash, content, copied_at_ms, next_seq, origin.as_str()],
+                     origin = excluded.origin,
+                     source_device = excluded.source_device",
+                params![hash, content, copied_at_ms, next_seq, origin.as_str(), device_label],
             )
             .map_err(|e| format!("failed to insert clipboard entry: {e}"))?;
 
@@ -274,7 +305,7 @@ impl ClipboardStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, content_hash, content, copied_at_ms, origin
+                "SELECT id, content_hash, content, copied_at_ms, origin, source_device
                  FROM entries
                  ORDER BY copied_at_ms DESC, seq DESC, id DESC
                  LIMIT ?1",
@@ -289,6 +320,7 @@ impl ClipboardStore {
                     content: r.get(2)?,
                     copied_at_ms: r.get(3)?,
                     origin: r.get(4)?,
+                    source_device: r.get(5)?,
                 })
             })
             .map_err(|e| format!("failed to query list_recent: {e}"))?;
@@ -509,6 +541,18 @@ impl ClipboardStore {
             )
             .map_err(|e| format!("failed to remove trusted peer: {e}"))?;
         Ok(rows > 0)
+    }
+
+    pub fn get_trusted_peer_name(&self, peer_id: &str) -> Result<Option<String>, String> {
+        use rusqlite::OptionalExtension as _;
+        self.conn
+            .query_row(
+                "SELECT display_name FROM trusted_peers WHERE peer_id = ?1",
+                params![peer_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to query trusted peer name: {e}"))
     }
 
     pub fn get_trusted_peer_key(&self, peer_id: &str) -> Result<Option<[u8; 32]>, String> {
@@ -753,5 +797,41 @@ mod tests {
             .unwrap();
         assert!(store.remove_trusted_peer("peer-x").unwrap());
         assert_eq!(store.get_trusted_peer_key("peer-x").unwrap(), None);
+    }
+
+    #[test]
+    fn store_migrates_legacy_entries_table_with_source_device() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content_hash TEXT NOT NULL UNIQUE,
+                content TEXT NOT NULL,
+                copied_at_ms INTEGER NOT NULL,
+                seq INTEGER NOT NULL DEFAULT 0,
+                origin TEXT NOT NULL DEFAULT 'local'
+            );
+            INSERT INTO entries (content_hash, content, copied_at_ms, seq, origin)
+                VALUES ('h1', 'legacy-local', 100, 1, 'local');
+            ",
+        )
+        .unwrap();
+
+        let store = ClipboardStore::init_connection(conn).unwrap();
+        store
+            .insert_entry_from(
+                "remote-clip",
+                200,
+                EntryOrigin::Remote,
+                Some("WorkMacBookPro"),
+            )
+            .unwrap();
+        let items = store.list_recent(10).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].content, "remote-clip");
+        assert_eq!(items[0].source_device.as_deref(), Some("WorkMacBoo"));
+        assert_eq!(items[1].content, "legacy-local");
+        assert_eq!(items[1].source_device, None);
     }
 }

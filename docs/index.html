@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Blip — Lightweight Clipboard Manager &amp; LAN Sync</title>
+  <style>
+    :root {
+      --bg: #0b0d12;
+      --surface: rgba(255, 255, 255, 0.05);
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #f3f5f8;
+      --muted: #9aa3b2;
+      --accent: #5b8cff;
+      --accent-hover: #749eff;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top center, #182032 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.6;
+      min-height: 100vh;
+    }
+    .container { max-width: 960px; margin: 0 auto; padding: 0 24px; }
+    header {
+      padding: 72px 0 48px;
+      text-align: center;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 13px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      font-size: clamp(2.4rem, 5vw, 3.6rem);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      margin-bottom: 14px;
+    }
+    .subtitle {
+      font-size: 1.15rem;
+      color: var(--muted);
+      max-width: 620px;
+      margin: 0 auto 32px;
+    }
+    .cta-group {
+      display: flex;
+      gap: 14px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 24px;
+      border-radius: 10px;
+      font-weight: 600;
+      text-decoration: none;
+      transition: transform 0.15s ease, background 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-secondary {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 18px;
+      margin: 40px 0 56px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      backdrop-filter: blur(12px);
+    }
+    .card h3 { font-size: 1.05rem; margin-bottom: 8px; }
+    .card p { color: var(--muted); font-size: 0.94rem; }
+    section { margin-bottom: 56px; }
+    h2 {
+      font-size: 1.5rem;
+      margin-bottom: 18px;
+      letter-spacing: -0.02em;
+    }
+    pre {
+      background: rgba(0, 0, 0, 0.45);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+      overflow-x: auto;
+      font-size: 0.9rem;
+      color: #d6e2ff;
+      margin-top: 10px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    th, td {
+      text-align: left;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.94rem;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    tr:last-child td { border-bottom: none; }
+    code {
+      background: rgba(255, 255, 255, 0.08);
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 0.88em;
+    }
+    footer {
+      text-align: center;
+      padding: 32px 0 48px;
+      color: var(--muted);
+      font-size: 0.9rem;
+      border-top: 1px solid var(--border);
+    }
+    footer a { color: var(--text); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="badge">Open Source · Rust · &lt; 40 MB Idle RAM</div>
+      <h1>Blip</h1>
+      <p class="subtitle">
+        An ultra-lightweight, keyboard-driven clipboard manager with native Liquid Glass UI and encrypted zero-cloud LAN sync for macOS &amp; Windows.
+      </p>
+      <div class="cta-group">
+        <a class="btn btn-primary" href="https://github.com/saikumargudelly/blip/releases">Download Latest Release</a>
+        <a class="btn btn-secondary" href="https://github.com/saikumargudelly/blip">View on GitHub</a>
+      </div>
+    </header>
+
+    <div class="grid">
+      <div class="card">
+        <h3>Sub-40 MB Footprint</h3>
+        <p>Built in Rust with egui (glow) and native OS compositors—no Electron, no Tauri, no webviews.</p>
+      </div>
+      <div class="card">
+        <h3>Liquid Glass &amp; Accordion</h3>
+        <p>Native macOS vibrancy and Windows Acrylic with smooth hover-triggered multiline &amp; color previews.</p>
+      </div>
+      <div class="card">
+        <h3>Encrypted LAN Sync</h3>
+        <p>Zero-cloud peer discovery via mDNS, 6-digit SPAKE2 PIN pairing, and Noise_XX encrypted TCP streams.</p>
+      </div>
+      <div class="card">
+        <h3>Password Manager Safe</h3>
+        <p>Automatically skips concealed/transient entries from 1Password and system password managers.</p>
+      </div>
+    </div>
+
+    <section>
+      <h2>Quick Shortcuts</h2>
+      <table>
+        <thead>
+          <tr><th>Action</th><th>macOS</th><th>Windows</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Summon / Hide Blip</td><td><code>Cmd + Option + V</code></td><td><code>Ctrl + Alt + V</code></td></tr>
+          <tr><td>Paste Selected Item</td><td><code>Enter</code></td><td><code>Enter</code></td></tr>
+          <tr><td>Quick-Paste 1–9</td><td><code>Cmd + 1..9</code></td><td><code>Ctrl + 1..9</code></td></tr>
+          <tr><td>Delete Item</td><td><code>Cmd + Backspace</code></td><td><code>Ctrl + Delete</code></td></tr>
+          <tr><td>Preferences</td><td><code>Cmd + ,</code></td><td><code>Ctrl + ,</code></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>macOS First-Launch Note</h2>
+      <p style="color: var(--muted);">
+        Because Blip is an independent open-source build without a paid Apple Developer ID, clear the macOS quarantine attribute after moving <code>Blip.app</code> to Applications:
+      </p>
+      <pre>xattr -dr com.apple.quarantine /Applications/Blip.app</pre>
+    </section>
+
+    <footer>
+      MIT License · <a href="https://github.com/saikumargudelly/blip">github.com/saikumargudelly/blip</a>
+    </footer>
+  </div>
+</body>
+</html>

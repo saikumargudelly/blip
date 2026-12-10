@@ -1,79 +1,89 @@
+<div align="center">
+
+<img src="assets/blip-icon.svg" width="96" alt="Blip Logo" />
+
 # Blip
 
-An ultra-lightweight (`< 40 MB` idle RAM), Rust-powered, keyboard-driven clipboard manager for macOS and Windows with OS-native Liquid Glass styling and zero-cloud, encrypted P2P LAN sync.
+**Ultra-lightweight, keyboard-driven clipboard manager & zero-cloud LAN sync for macOS and Windows.**
 
-Built natively on `eframe` / `egui` using the `glow` OpenGL backend (no Electron, Tauri, webviews, or `wgpu`), backed by a configurable SQLite history store (default 200 items, `50`/`100`/`200`/`500` selectable) and password-manager-safe OS clipboard watchers.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/saikumargudelly/blip?color=brightgreen)](https://github.com/saikumargudelly/blip/releases)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-black?logo=apple)](https://github.com/saikumargudelly/blip/releases)
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows)](https://github.com/saikumargudelly/blip/releases)
 
----
+[Download Latest Release](https://github.com/saikumargudelly/blip/releases) · [Website](https://saikumargudelly.github.io/blip/) · [Report a Bug](https://github.com/saikumargudelly/blip/issues)
 
-## Keyboard Shortcuts & UI Controls
-
-| Action | macOS | Windows |
-|---|---|---|
-| **Summon / Toggle Panel** | `Cmd + Option + V` (rebindable) *(or click Menu Bar paperclip)* | `Ctrl + Alt + V` (rebindable) |
-| **Navigate History** | `Up` / `Down` or `Ctrl + P` / `Ctrl + N` | `Up` / `Down` or `Ctrl + P` / `Ctrl + N` |
-| **Paste Selected Entry** | `Enter` | `Enter` |
-| **Quick-Paste Top 9** | `Cmd + 1` .. `Cmd + 9` | `Ctrl + 1` .. `Ctrl + 9` |
-| **Delete Selected Entry** | `Cmd + Backspace` | `Ctrl + Delete` |
-| **Open / Close Preferences** | `Cmd + ,` *(or Gear icon)* | `Ctrl + ,` *(or Gear icon)* |
-| **Clear Clipboard & History** | Header Trash icon | Header Trash icon |
-| **Dismiss Without Pasting** | `Esc` (or click outside) | `Esc` (or click outside) |
-
-> Typing anywhere inside the panel automatically routes keystrokes into the search bar (`Fuzzy`, `Exact`, or `Starts with` modes).
+</div>
 
 ---
 
-## Tabbed Preferences (`Cmd + ,` / `Ctrl + ,`)
+## Why Blip?
 
-- **General:** Toggle **Launch at login**, record a custom global summon shortcut, choose **Search Mode** (`Fuzzy`, `Exact`, `Starts with`), and configure auto-paste / quick-paste numbers.
-- **Storage:** Set the SQLite history limit (`50`, `100`, `200`, `500`), inspect stored item count, or clear all history.
-- **Appearance:** Show or hide the macOS menu bar icon and bottom sync status footer.
-- **Ignore:** Password managers (`ConcealedType`, `TransientType`, 1Password, Windows `ExcludeClipboardContentFromMonitorProcessing`) are always blocked automatically; add custom ignored keywords or bundle IDs here.
-- **LAN Sync:** View your local `Peer ID`, generate a 6-digit pairing PIN, connect to a peer by IP/host + PIN, or remove paired devices.
-
----
-
-## LAN Sync Guide (Zero-Cloud P2P)
-
-Blip discovers peers on your local network via link-local mDNS (`_blip-sync._tcp.local.`), pairs devices using a 6-digit **SPAKE2** PIN exchange to establish trusted **`ed25519-dalek`** identities, and transfers clipboard updates over encrypted **`Noise_XX`** (`snow`) TCP streams.
-
-You can pair from the **Preferences -> LAN Sync** tab (or the bottom footer's **Pair Device** button), or directly from the search bar:
-
-1. **On Machine A:** Summon Blip and type:
-   ```text
-   /pair
-   ```
-   Press `Enter`. Blip opens a 60-second pairing window and displays a generated 6-digit PIN along with Machine A's peer name.
-
-2. **On Machine B:** Summon Blip and type:
-   ```text
-   /pair <ip-or-peer-name> <pin>
-   ```
-   Press `Enter` (for example: `/pair 192.168.1.42:51234 482910` or `/pair WorkMac 482910`). Both machines authenticate via SPAKE2 and persist each other's `ed25519` public keys in SQLite (`trusted_peers`).
-
-3. **Verify Peers:** Type `/peers` and press `Enter` to view trusted and LAN-discovered `Noise_XX` peers.
+- **Sub-40 MB Idle RAM:** Built in pure Rust with `egui` (`glow` backend) and native OS compositors—typically sits around **~8.5 MB** idle RSS on macOS. Zero Electron, zero Tauri, zero webviews.
+- **Liquid Glass UI:** Native `NSVisualEffectView` on macOS and DWM Acrylic on Windows, with a compact vertical popover and smooth hover-triggered accordion previews.
+- **100% Keyboard-Driven:** Summon from anywhere, fuzzy-search with `nucleo-matcher`, and paste directly into the active app without touching your mouse.
+- **Smart Content Badges:** Automatic detection for **Hex Colors** (with live color swatches), **URLs**, **JSON**, and **Multiline** snippets.
+- **Zero-Cloud Encrypted LAN Sync:** Automatically discovers devices on your local network via `mDNS`, pairs with a 6-digit `SPAKE2` PIN, and syncs clipboard history over `Noise_XX` (`ed25519-dalek`) TCP streams.
+- **Privacy & Password Manager Safe:** Automatically ignores concealed/transient clipboard entries from 1Password, Bitwarden, and macOS/Windows password managers, plus custom ignore keywords in Preferences.
 
 ---
 
 ## Installation
 
-### Download Prebuilt Releases (`v0.1.0`+)
-1. Download the archive for your platform from the **GitHub Releases** page (and verify against the `.sha256` checksums):
-   - **macOS (Apple Silicon):** `Blip-macos-aarch64.dmg` (drag `Blip.app` into `Applications`) or `Blip-macos-aarch64.zip`
-   - **Windows (x64):** `blip.exe`
-2. **macOS Gatekeeper Quarantine (First Launch):** Because Blip is an independent open-source build without a paid Apple Developer ID certificate, macOS quarantines browser downloads on first launch. Clear quarantine with:
+### macOS (Apple Silicon)
+
+1. Download **`Blip-macos-aarch64.dmg`** (or `Blip-macos-aarch64.zip`) from the [Releases](https://github.com/saikumargudelly/blip/releases) page.
+2. Open the `.dmg` and drag **Blip.app** into **Applications**.
+3. Because Blip is an independent open-source build without a paid Apple Developer ID, macOS quarantines browser downloads on first launch. Clear the quarantine flag with:
    ```bash
    xattr -dr com.apple.quarantine /Applications/Blip.app
    ```
-   *(Or open **System Settings -> Privacy & Security -> Open Anyway**.)*
-3. **macOS Accessibility Permissions:** On first launch, Blip checks `AXIsProcessTrustedWithOptions`. If Accessibility access has not been granted yet, Blip alerts you and opens **System Settings -> Privacy & Security -> Accessibility** (or **Device Control and Data Access**). Toggle **Blip** on and relaunch so `Cmd + V` paste simulation works across apps.
+   *(Alternatively: **System Settings -> Privacy & Security -> Open Anyway**).*
+4. On first launch, grant **Accessibility** permission when prompted so Blip can simulate `Cmd+V` paste shortcuts.
 
-### Build from Source
+### Windows (x64)
+
+1. Download **`blip.exe`** from the [Releases](https://github.com/saikumargudelly/blip/releases) page.
+2. Run `blip.exe` (auto-launch on login can be toggled in **Preferences -> General**).
+
+---
+
+## Shortcuts & Commands
+
+| Action | macOS | Windows |
+| :--- | :--- | :--- |
+| **Summon / Hide Blip** | `Cmd + Option + V` *(customizable)* | `Ctrl + Alt + V` *(customizable)* |
+| **Paste Selected Item** | `Enter` | `Enter` |
+| **Quick-Paste Items 1–9** | `Cmd + 1` … `Cmd + 9` | `Ctrl + 1` … `Ctrl + 9` |
+| **Navigate List** | `↑` / `↓` or `Ctrl + P` / `Ctrl + N` | `↑` / `↓` or `Ctrl + P` / `Ctrl + N` |
+| **Delete Selected Item** | `Cmd + Backspace` | `Ctrl + Delete` |
+| **Open Preferences** | `Cmd + ,` or Gear icon | `Ctrl + ,` or Gear icon |
+
+---
+
+## Zero-Cloud LAN Sync
+
+Sync your clipboard across Macs and Windows PCs on the same Wi-Fi/LAN without any cloud server:
+
+1. **On Device A:** Click **Pair Device** (or type `/pair` in the search bar and press `Enter`) to generate a 6-digit `SPAKE2` PIN.
+2. **On Device B:** Type `/pair <ip> <pin>` (or use **Preferences -> LAN Sync**) and press `Enter` to exchange `ed25519` identity keys.
+3. **Check Connected Peers:** Type `/peers` or open **Preferences -> LAN Sync**.
+
+---
+
+## Building from Source
+
 ```bash
+# macOS .app + .dmg bundle
+cargo install cargo-bundle
+cargo bundle --release
+
+# Windows binary
 cargo build --release
 ```
-To create the macOS `.app` bundle locally (`LSUIElement` accessory mode):
-```bash
-cargo install cargo-bundle --locked
-cargo bundle --release
-```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) for details.

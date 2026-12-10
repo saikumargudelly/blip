@@ -1,3 +1,4 @@
+pub mod classify;
 pub mod db;
 pub mod hotkey;
 pub mod paste;

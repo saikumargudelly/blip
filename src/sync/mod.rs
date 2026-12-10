@@ -404,7 +404,7 @@ fn verify_noise_auth_proof(
     peer_auth: &[u8],
     remote_noise_static: &[u8],
     store: &Arc<Mutex<ClipboardStore>>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if peer_auth.len() != 96 {
         return Err("invalid peer auth frame".to_owned());
     }
@@ -415,15 +415,15 @@ fn verify_noise_auth_proof(
         &peer_sig,
         &noise_auth_message(remote_noise_static),
     )?;
-    if store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_trusted_peer_key(&peer_id)?
-        != Some(peer_pub)
-    {
+    let guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.get_trusted_peer_key(&peer_id)? != Some(peer_pub) {
         return Err("untrusted remote peer".to_owned());
     }
-    Ok(())
+    let peer_name = guard
+        .get_trusted_peer_name(&peer_id)?
+        .map(|n| crate::db::format_short_device_label(&n))
+        .unwrap_or_else(|| "LAN".to_owned());
+    Ok(peer_name)
 }
 
 /// Initiates SPAKE2 PIN pairing (`MODE_PAIR`) against `addr` and persists the verified peer
@@ -679,7 +679,7 @@ async fn handle_inbound_connection_with_timeout(
                 .map_err(|e| format!("noise transport transition failed: {e}"))?;
 
             let peer_auth = read_noise_chunked(&mut stream, &mut transport, 256).await?;
-            verify_noise_auth_proof(&peer_auth, &remote_static, store)?;
+            let peer_device = verify_noise_auth_proof(&peer_auth, &remote_static, store)?;
 
             let auth_payload = build_noise_auth_proof(local_identity, &keypair.public);
             write_noise_chunked(&mut stream, &mut transport, &auth_payload).await?;
@@ -719,8 +719,13 @@ async fn handle_inbound_connection_with_timeout(
                     if guard.top_hash()? == Some(hash_content(&text)) {
                         continue;
                     }
-                    // Persist with EntryOrigin::Remote (never re-broadcast).
-                    guard.insert_entry(&text, now_epoch_ms(), EntryOrigin::Remote)?
+                    // Persist with EntryOrigin::Remote and source_device (never re-broadcast).
+                    guard.insert_entry_from(
+                        &text,
+                        now_epoch_ms(),
+                        EntryOrigin::Remote,
+                        Some(&peer_device),
+                    )?
                 };
                 if inserted == InsertOutcome::Inserted {
                     remote_dirty.store(true, Ordering::Release);

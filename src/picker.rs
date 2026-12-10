@@ -191,6 +191,7 @@ mod tests {
             content: content.to_owned(),
             copied_at_ms,
             origin: "local".to_owned(),
+            source_device: None,
         }
     }
 

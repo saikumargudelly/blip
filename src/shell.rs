@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::sync::{atomic::AtomicBool, Arc};
 
-use crate::db::{AppConfig, ClipboardStore, SearchMode, TrustedPeer};
+use crate::classify::{classify_content, ContentBadge};
+use crate::db::{now_epoch_ms, AppConfig, ClipboardEntry, ClipboardStore, SearchMode, TrustedPeer};
 use crate::hotkey::{
     default_hotkey, format_hotkey_display, hotkey_from_egui_chord, serialize_hotkey,
     HotkeyRebinder, UiCommandSink, VisibilityState, CONFIG_KEY_GLOBAL_HOTKEY,
@@ -15,10 +16,10 @@ use crate::sync::{parse_slash_command, SlashCommand, SyncGuard, SyncHandle};
 use crate::watcher::{SuppressionRegistry, WatcherGuard};
 use global_hotkey::hotkey::HotKey;
 
-pub const PANEL_WIDTH: f32 = 480.0;
-pub const PANEL_HEIGHT: f32 = 360.0;
-pub const PREFS_WIDTH: f32 = 500.0;
-pub const PREFS_HEIGHT: f32 = 420.0;
+pub const PANEL_WIDTH: f32 = 340.0;
+pub const PANEL_HEIGHT: f32 = 520.0;
+pub const PREFS_WIDTH: f32 = 340.0;
+pub const PREFS_HEIGHT: f32 = 520.0;
 const HIDDEN_IDLE_SIZE: [f32; 2] = [1.0, 1.0];
 const OFFSCREEN_IDLE_POS: [f32; 2] = [-10_000.0, -10_000.0];
 const SEARCH_INPUT_ID: &str = "blip_search_input";
@@ -279,18 +280,26 @@ impl BlipApp {
         }
     }
 
+    fn active_panel_dimensions(&self) -> (f32, f32) {
+        if self.show_preferences {
+            (PREFS_WIDTH, PREFS_HEIGHT)
+        } else {
+            (PANEL_WIDTH, PANEL_HEIGHT)
+        }
+    }
+
     fn set_preferences_open(&mut self, ctx: &egui::Context, open: bool) {
         self.show_preferences = open;
         self.recording_hotkey = false;
         self.recorded_hotkey_draft = None;
-        let (w, h) = if open {
+        if open {
             self.cached_db_count = self.store.count().unwrap_or(0);
             self.refresh_trusted_peers();
-            (PREFS_WIDTH, PREFS_HEIGHT)
-        } else {
-            (PANEL_WIDTH, PANEL_HEIGHT)
-        };
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+        }
+        let (w, h) = ctx
+            .input(|i| i.viewport().inner_rect.map(|r| (r.width(), r.height())))
+            .filter(|(w, h)| *w >= 200.0 && *h >= 200.0)
+            .unwrap_or_else(|| self.active_panel_dimensions());
         self.platform.reclamp_to_screen(w, h);
     }
 
@@ -368,8 +377,11 @@ impl BlipApp {
             let _ = self.picker.load_from_store(&self.store, &self.query);
             self.cached_db_count = self.store.count().unwrap_or(0);
             self.refresh_trusted_peers();
-            self.platform
-                .show_near_cursor(PANEL_WIDTH, PANEL_HEIGHT, ctx.pixels_per_point());
+            let (w, h) = ctx
+                .input(|i| i.viewport().inner_rect.map(|r| (r.width(), r.height())))
+                .filter(|(w, h)| *w >= 200.0 && *h >= 200.0)
+                .unwrap_or_else(|| self.active_panel_dimensions());
+            self.platform.show_near_cursor(w, h, ctx.pixels_per_point());
         } else if self
             .sync_handle
             .as_ref()
@@ -543,15 +555,8 @@ impl BlipApp {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 ui.visuals_mut().widgets.noninteractive.bg_fill = egui::Color32::TRANSPARENT;
 
-                let brand_color = if dark_mode {
-                    egui::Color32::from_white_alpha(120)
-                } else {
-                    egui::Color32::from_black_alpha(120)
-                };
-
                 let mut text_edit_rect = egui::Rect::NOTHING;
                 let mut right_icons_left_x = f32::INFINITY;
-                let mut clear_clicked = false;
                 let mut toggle_prefs = false;
                 let header_frame_resp = egui::Frame::none()
                     .inner_margin(egui::Margin::same(8.0))
@@ -572,7 +577,7 @@ impl BlipApp {
                                 let title_btn = ui
                                     .add(
                                         egui::Label::new(
-                                            egui::RichText::new("Preferences")
+                                            egui::RichText::new("Blip Preferences")
                                                 .strong()
                                                 .size(15.0)
                                                 .color(palette.text_primary),
@@ -606,27 +611,30 @@ impl BlipApp {
                                     },
                                 );
                             } else {
-                                ui.label(
-                                    egui::RichText::new("Blip")
-                                        .strong()
-                                        .size(15.0)
-                                        .color(brand_color),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("Blip")
+                                            .strong()
+                                            .size(15.0)
+                                            .color(palette.text_muted),
+                                    )
+                                    .selectable(false),
                                 );
-                                ui.add_space(8.0);
+                                ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new("🔍")
                                         .size(15.0)
                                         .color(palette.text_muted),
                                 );
                                 ui.add_space(8.0);
-                                let search_width = (ui.available_width() - 48.0).max(80.0);
+                                let search_width = (ui.available_width() - 28.0).max(80.0);
                                 let response = ui.add(
                                     egui::TextEdit::singleline(&mut self.query)
                                         .id(search_id)
                                         .frame(false)
-                                        .font(egui::FontId::proportional(17.0))
+                                        .font(egui::FontId::proportional(16.0))
                                         .text_color(palette.text_primary)
-                                        .hint_text("Search history or /pair, /peers…")
+                                        .hint_text("Search or /pair, /peers…")
                                         .desired_width(search_width),
                                 );
                                 text_edit_rect = response.rect;
@@ -655,32 +663,13 @@ impl BlipApp {
                                         if gear_btn.clicked() {
                                             toggle_prefs = true;
                                         }
-
-                                        ui.add_space(8.0);
-
-                                        let trash_svg = egui::Image::from_bytes(
-                                            "bytes://trash.svg",
-                                            include_bytes!("../assets/trash.svg"),
-                                        )
-                                        .fit_to_exact_size(egui::vec2(16.0, 16.0))
-                                        .tint(palette.text_muted);
-                                        let trash_btn = ui
-                                            .add(egui::Button::image(trash_svg).frame(false))
-                                            .on_hover_text("Clear clipboard & history")
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if trash_btn.clicked() {
-                                            clear_clicked = true;
-                                        }
-                                        right_icons_left_x = trash_btn.rect.left();
+                                        right_icons_left_x = gear_btn.rect.left();
                                     },
                                 );
                             }
                         });
                     });
 
-                if clear_clicked {
-                    self.clear_clipboard_and_history();
-                }
                 if toggle_prefs {
                     self.set_preferences_open(ctx, !self.show_preferences);
                 }
@@ -765,40 +754,99 @@ impl BlipApp {
                         });
                     });
                 } else {
+                    let pill_fill = if dark_mode {
+                        egui::Color32::from_white_alpha(18)
+                    } else {
+                        egui::Color32::from_black_alpha(16)
+                    };
+                    let swatch_border = if dark_mode {
+                        egui::Color32::from_white_alpha(60)
+                    } else {
+                        egui::Color32::from_black_alpha(60)
+                    };
+
                     egui::ScrollArea::vertical()
                         .max_height(list_height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let base_height: f32 = 28.0;
+                            let expanded_height: f32 = 156.0;
+
                             for (row_idx, entry) in self.picker.filtered_entries() {
                                 let is_selected = row_idx == selected_idx;
-                                let preview = single_line_preview(&entry.content, 96);
-                                let is_remote = entry.origin == "remote";
+                                let badge = classify_content(&entry.content);
+                                let device_badge = entry
+                                    .source_device
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| (entry.origin == "remote").then_some("LAN"));
 
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 28.0),
+                                let row_id = ui.id().with("accordion").with(entry.id);
+                                let was_hovered = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
+                                let linear_anim =
+                                    ui.ctx().animate_bool_with_time(row_id, was_hovered, 0.22);
+                                if linear_anim > 0.0 && linear_anim < 1.0 {
+                                    ui.ctx().request_repaint();
+                                }
+                                let anim = linear_anim * linear_anim * (3.0 - 2.0 * linear_anim);
+
+                                let current_height =
+                                    base_height + ((expanded_height - base_height) * anim);
+                                let (row_rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), current_height),
                                     egui::Sense::click(),
                                 );
                                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let is_hovered =
+                                    resp.hovered() || ui.rect_contains_pointer(row_rect);
+                                ui.ctx().data_mut(|d| d.insert_temp(row_id, is_hovered));
 
-                                if is_selected {
-                                    let highlight = if dark_mode {
-                                        egui::Color32::from_white_alpha(30)
+                                if is_selected || anim > 0.01 {
+                                    let card = row_rect.shrink2(egui::vec2(2.0, 0.0));
+                                    let alpha = if is_selected {
+                                        (10.0 + 8.0 * anim).round() as u8
                                     } else {
-                                        egui::Color32::from_black_alpha(28)
+                                        (15.0 * anim).round() as u8
+                                    };
+                                    let fill = if dark_mode {
+                                        egui::Color32::from_white_alpha(alpha)
+                                    } else {
+                                        egui::Color32::from_black_alpha(alpha)
+                                    };
+                                    let stroke_color = if is_selected {
+                                        palette.pill_stroke
+                                    } else {
+                                        palette.pill_stroke.gamma_multiply(anim)
                                     };
                                     ui.painter().rect_filled(
-                                        rect.shrink2(egui::vec2(2.0, 0.0)),
+                                        card,
                                         egui::Rounding::same(ROW_CORNER_RADIUS),
-                                        highlight,
+                                        fill,
                                     );
-                                } else if resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        rect.shrink2(egui::vec2(2.0, 0.0)),
+                                    ui.painter().rect_stroke(
+                                        card,
                                         egui::Rounding::same(ROW_CORNER_RADIUS),
-                                        glass_row_fill(dark_mode, false, true),
+                                        egui::Stroke::new(1.0_f32, stroke_color),
                                     );
                                 }
 
+                                let mut row_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(row_rect)
+                                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                                );
+                                row_ui.set_clip_rect(row_rect.intersect(ui.clip_rect()));
+
+                                // --- DRAW BASE ROW ---
+                                let rect = egui::Rect::from_min_size(
+                                    row_rect.min,
+                                    egui::vec2(row_rect.width(), base_height),
+                                );
+
+                                let preview = single_line_preview(&entry.content, 64);
                                 let mut right_cursor_x = rect.right() - 8.0;
                                 if self.config.show_quick_paste_numbers && row_idx < 9 {
                                     #[cfg(target_os = "macos")]
@@ -819,21 +867,54 @@ impl BlipApp {
                                     ui.painter().galley(pos, shortcut_galley, hint_color);
                                 }
 
-                                if is_remote {
-                                    let lan_galley = ui.painter().layout_no_wrap(
-                                        "LAN".to_owned(),
+                                if let Some(dev) = device_badge {
+                                    let dev_galley = ui.painter().layout_no_wrap(
+                                        dev.to_owned(),
                                         egui::FontId::proportional(10.0),
-                                        hint_color,
+                                        palette.text_primary,
                                     );
-                                    let pos = egui::pos2(
-                                        right_cursor_x - lan_galley.size().x,
-                                        rect.center().y - lan_galley.size().y * 0.5,
+                                    let pill_w = dev_galley.size().x + 10.0;
+                                    let pill_h = 16.0;
+                                    let pill_rect = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            right_cursor_x - pill_w,
+                                            rect.center().y - pill_h * 0.5,
+                                        ),
+                                        egui::vec2(pill_w, pill_h),
                                     );
-                                    right_cursor_x = pos.x - 8.0;
-                                    ui.painter().galley(pos, lan_galley, hint_color);
+                                    ui.painter().rect_filled(
+                                        pill_rect,
+                                        egui::Rounding::same(4.0),
+                                        pill_fill,
+                                    );
+                                    let text_pos = egui::pos2(
+                                        pill_rect.left() + 5.0,
+                                        rect.center().y - dev_galley.size().y * 0.5,
+                                    );
+                                    ui.painter()
+                                        .galley(text_pos, dev_galley, palette.text_primary);
+                                    right_cursor_x = pill_rect.left() - 6.0;
                                 }
 
-                                let left_x = rect.left() + 8.0;
+                                let mut left_x = rect.left() + 8.0;
+                                if let ContentBadge::Color(swatch_color) = badge {
+                                    let swatch_rect = egui::Rect::from_min_size(
+                                        egui::pos2(left_x, rect.center().y - 5.0),
+                                        egui::vec2(10.0, 10.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        swatch_rect,
+                                        egui::Rounding::same(3.0),
+                                        swatch_color,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        swatch_rect,
+                                        egui::Rounding::same(3.0),
+                                        egui::Stroke::new(1.0_f32, swatch_border),
+                                    );
+                                    left_x += 16.0;
+                                }
+
                                 let max_text_width = (right_cursor_x - left_x).max(20.0);
                                 let mut job = egui::text::LayoutJob::single_section(
                                     preview,
@@ -857,10 +938,50 @@ impl BlipApp {
                                 ui.painter()
                                     .galley(text_pos, text_galley, palette.text_primary);
 
+                                if anim > 0.01 {
+                                    let details_rect = egui::Rect::from_min_max(
+                                        row_rect.min + egui::vec2(8.0, base_height),
+                                        row_rect.max - egui::vec2(8.0, 4.0),
+                                    );
+                                    if details_rect.height() > 2.0 {
+                                        row_ui.allocate_new_ui(
+                                            egui::UiBuilder::new().max_rect(details_rect),
+                                            |exp_ui| {
+                                                exp_ui.set_clip_rect(
+                                                    details_rect.intersect(exp_ui.clip_rect()),
+                                                );
+                                                Self::render_expanded_details(
+                                                    exp_ui,
+                                                    entry,
+                                                    badge,
+                                                    dark_mode,
+                                                    anim,
+                                                    palette.text_primary,
+                                                    palette.text_muted,
+                                                );
+                                            },
+                                        );
+
+                                        let hint_alpha = (120.0 * anim).round() as u8;
+                                        let hint_color = if dark_mode {
+                                            egui::Color32::from_white_alpha(hint_alpha)
+                                        } else {
+                                            egui::Color32::from_black_alpha(hint_alpha)
+                                        };
+                                        row_ui.painter().text(
+                                            details_rect.right_bottom(),
+                                            egui::Align2::RIGHT_BOTTOM,
+                                            "Press Enter to paste",
+                                            egui::FontId::proportional(11.0),
+                                            hint_color,
+                                        );
+                                    }
+                                }
+
                                 if resp.clicked() {
                                     clicked_payload = Some(entry.content.clone());
                                 }
-                                if is_selected {
+                                if is_selected && (up || down) {
                                     resp.scroll_to_me(Some(egui::Align::Center));
                                 }
                             }
@@ -941,6 +1062,120 @@ impl BlipApp {
                     }
                 }
             });
+    }
+
+    fn format_relative_age_verbose(now_ms: i64, copied_at_ms: i64) -> String {
+        let elapsed_secs = now_ms.saturating_sub(copied_at_ms).max(0) / 1000;
+        if elapsed_secs < 60 {
+            "just now".to_owned()
+        } else if elapsed_secs < 3600 {
+            format!("{}m ago", elapsed_secs / 60)
+        } else if elapsed_secs < 86_400 {
+            format!("{}h ago", elapsed_secs / 3600)
+        } else {
+            format!("{}d ago", elapsed_secs / 86_400)
+        }
+    }
+
+    fn render_expanded_details(
+        ui: &mut egui::Ui,
+        entry: &ClipboardEntry,
+        badge: ContentBadge,
+        dark_mode: bool,
+        anim: f32,
+        text_primary: egui::Color32,
+        text_muted: egui::Color32,
+    ) {
+        let pill_alpha = (18.0 * anim).round() as u8;
+        let pill_fill = if dark_mode {
+            egui::Color32::from_white_alpha(pill_alpha)
+        } else {
+            egui::Color32::from_black_alpha(pill_alpha)
+        };
+        let swatch_alpha = (60.0 * anim).round() as u8;
+        let swatch_border = if dark_mode {
+            egui::Color32::from_white_alpha(swatch_alpha)
+        } else {
+            egui::Color32::from_black_alpha(swatch_alpha)
+        };
+        let body_alpha = (200.0 * anim).round() as u8;
+        let body_color = if dark_mode {
+            egui::Color32::from_white_alpha(body_alpha)
+        } else {
+            egui::Color32::from_black_alpha(body_alpha)
+        };
+        let age = Self::format_relative_age_verbose(now_epoch_ms(), entry.copied_at_ms);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            ui.horizontal(|ui| {
+                egui::Frame {
+                    fill: pill_fill,
+                    rounding: egui::Rounding::same(4.0),
+                    inner_margin: egui::Margin::symmetric(6.0, 2.0),
+                    ..Default::default()
+                }
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(badge.label())
+                                .size(10.0)
+                                .color(text_primary.gamma_multiply(anim)),
+                        )
+                        .selectable(false),
+                    );
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(age)
+                                .size(10.5)
+                                .color(text_muted.gamma_multiply(anim)),
+                        )
+                        .selectable(false),
+                    );
+                });
+            });
+
+            if let ContentBadge::Color(c) = badge {
+                let (swatch_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 20.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(
+                    swatch_rect,
+                    egui::Rounding::same(4.0),
+                    c.gamma_multiply(anim),
+                );
+                ui.painter().rect_stroke(
+                    swatch_rect,
+                    egui::Rounding::same(4.0),
+                    egui::Stroke::new(1.0_f32, swatch_border),
+                );
+            }
+
+            let scroll_max_h = (ui.available_height() - 22.0).clamp(1.0, 100.0 * anim);
+            egui::ScrollArea::vertical()
+                .id_salt(ui.id().with("accordion_body").with(entry.id))
+                .max_height(scroll_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let text = match badge {
+                        ContentBadge::Json
+                        | ContentBadge::Color(_)
+                        | ContentBadge::Multiline(_) => egui::RichText::new(&entry.content)
+                            .size(12.0)
+                            .monospace()
+                            .color(body_color),
+                        ContentBadge::Url | ContentBadge::Plain => {
+                            egui::RichText::new(&entry.content)
+                                .size(12.0)
+                                .color(body_color)
+                        }
+                    };
+                    ui.add(egui::Label::new(text).wrap().selectable(false));
+                });
+        });
     }
 
     fn render_preferences_body(
@@ -1833,7 +2068,7 @@ mod tests {
 
         assert_eq!(
             platform.recorded(),
-            vec!["hide:restore=false", "show:480x360"]
+            vec!["hide:restore=false", "show:340x520"]
         );
         assert!(ctx.memory(|m| m.has_focus(egui::Id::new(SEARCH_INPUT_ID))));
     }
@@ -1903,12 +2138,12 @@ mod tests {
             platform.recorded(),
             vec![
                 "hide:restore=false",
-                "show:480x360",
+                "show:340x520",
                 "hide:restore=true",
-                "show:480x360",
+                "show:340x520",
                 "clear_fg",
                 "hide:restore=false",
-                "show:480x360",
+                "show:340x520",
                 "hide:restore=true",
             ]
         );
@@ -1964,7 +2199,7 @@ mod tests {
         assert_eq!(*pasted.lock().unwrap(), vec!["older-item".to_owned()]);
         assert_eq!(
             platform.recorded(),
-            vec!["hide:restore=false", "show:480x360", "hide:restore=true"]
+            vec!["hide:restore=false", "show:340x520", "hide:restore=true"]
         );
     }
 
@@ -2134,6 +2369,141 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some(serialize_hotkey(new_hk).as_str())
+        );
+    }
+
+    #[test]
+    fn live_preview_is_enabled_by_default_and_updates_on_keyboard_navigation() {
+        let visibility = Arc::new(VisibilityState::new());
+        let sink = Arc::new(RecordingSink::default());
+        let platform = Arc::new(RecordingPlatformWindow::default());
+        let store = ClipboardStore::open_in_memory().unwrap();
+        store
+            .insert_entry_from("{\"hello\": 1}", 100, EntryOrigin::Remote, Some("WorkMac"))
+            .unwrap();
+        store
+            .insert_entry("https://example.com", 200, EntryOrigin::Local)
+            .unwrap();
+        let suppression = Arc::new(SuppressionRegistry::new());
+        let mut app = BlipApp::new(visibility.clone(), sink, platform, store, suppression, None);
+
+        assert_eq!(app.active_panel_dimensions(), (PANEL_WIDTH, PANEL_HEIGHT));
+        assert!(visibility.toggle());
+        let ctx = egui::Context::default();
+        let down_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(down_input, |ctx| {
+            app.step_ui(ctx);
+        });
+        assert_eq!(app.picker.selected_index(), 1);
+        assert_eq!(
+            app.picker.selected_entry().map(|e| e.content.as_str()),
+            Some("{\"hello\": 1}")
+        );
+    }
+
+    #[test]
+    fn accordion_hover_expands_row_and_pushes_next_row_down() {
+        let visibility = Arc::new(VisibilityState::new());
+        let sink = Arc::new(RecordingSink::default());
+        let platform = Arc::new(RecordingPlatformWindow::default());
+        let store = ClipboardStore::open_in_memory().unwrap();
+        store
+            .insert_entry("second item\nline 2\nline 3", 100, EntryOrigin::Local)
+            .unwrap();
+        store
+            .insert_entry(
+                "first item\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9",
+                200,
+                EntryOrigin::Local,
+            )
+            .unwrap();
+        let suppression = Arc::new(SuppressionRegistry::new());
+        let mut app = BlipApp::new(visibility.clone(), sink, platform, store, suppression, None);
+        assert!(visibility.toggle());
+
+        let ctx = egui::Context::default();
+        // Frame 1: initial layout at t = 0.0
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(0.0),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(PANEL_WIDTH, PANEL_HEIGHT),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.step_ui(ctx),
+        );
+
+        // Hover over row 0 (y = 65 is inside first row below the ~48px search header)
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(0.05),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(PANEL_WIDTH, PANEL_HEIGHT),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(100.0, 65.0))],
+                ..Default::default()
+            },
+            |ctx| app.step_ui(ctx),
+        );
+
+        // Advance time by 0.25s so 150ms animation completes
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(0.30),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(PANEL_WIDTH, PANEL_HEIGHT),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(100.0, 65.0))],
+                ..Default::default()
+            },
+            |ctx| app.step_ui(ctx),
+        );
+
+        // Verify row 0 is expanded and row 1 is pushed below row 0 without overlap.
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(0.35),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(PANEL_WIDTH, PANEL_HEIGHT),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(100.0, 180.0))],
+                ..Default::default()
+            },
+            |ctx| app.step_ui(ctx),
+        );
+        // "Press Enter to paste" should be rendered inside row 0's expanded area (around y ~ 200),
+        // and "second item" (row 1) must be positioned below row 0 (y >= 220), never overlapping.
+        let mut press_enter_y = None;
+        let mut second_item_y = None;
+        for clipped in &out.shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                let s = text.galley.text();
+                if s == "Press Enter to paste" {
+                    press_enter_y = Some(text.pos.y);
+                } else if s.starts_with("second item") {
+                    second_item_y = Some(text.pos.y);
+                }
+            }
+        }
+        let press_y = press_enter_y.expect("expanded row 0 should render Press Enter to paste");
+        let second_y = second_item_y.expect("row 1 should render second item");
+        assert!(
+            second_y > press_y + 10.0,
+            "row 1 (y={second_y}) must be pushed below expanded row 0 footer (y={press_y})"
         );
     }
 }
