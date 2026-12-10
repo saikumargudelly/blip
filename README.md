@@ -59,7 +59,7 @@ You can pair from the **Preferences -> LAN Sync** tab (or the bottom footer's **
 
 ### Download Prebuilt Releases (`v0.1.0`+)
 1. Download the archive for your platform from the **GitHub Releases** page (and verify against the `.sha256` checksums):
-   - **macOS (Apple Silicon):** `Blip-macos-aarch64.zip` (extract `Blip.app` into `/Applications`)
+   - **macOS (Apple Silicon):** `Blip-macos-aarch64.dmg` (drag `Blip.app` into `Applications`) or `Blip-macos-aarch64.zip`
    - **Windows (x64):** `blip.exe`
 2. **macOS Gatekeeper Quarantine (First Launch):** Because Blip is an independent open-source build without a paid Apple Developer ID certificate, macOS quarantines browser downloads on first launch. Clear quarantine with:
    ```bash
