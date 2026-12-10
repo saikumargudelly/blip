@@ -874,6 +874,23 @@ declare_class!(
 
         #[method(pairDeviceClicked:)]
         fn pair_device_clicked(&self, _sender: Option<&AnyObject>) {
+            let nearby_peer = {
+                let st = self.ivars().state.borrow();
+                st.sync_handle
+                    .as_ref()
+                    .and_then(|s| s.discovered_peers().into_iter().next())
+            };
+            if let Some(peer) = nearby_peer {
+                let st = self.ivars().state.borrow();
+                if let Some(ref sync) = st.sync_handle {
+                    let _ = sync.start_pair_with_target(peer.peer_id, "000000".to_owned());
+                }
+                if st.status_label_ptr != 0 {
+                    let lbl = unsafe { &*(st.status_label_ptr as *const NSTextField) };
+                    unsafe { lbl.setStringValue(ns_string!("● Pairing…")) };
+                }
+                return;
+            }
             {
                 let mut st = self.ivars().state.borrow_mut();
                 st.active_settings_tab = 2;
@@ -1870,7 +1887,13 @@ impl BlipAppKitController {
                 [target, pin] => {
                     sync.start_pair_with_target((*target).to_owned(), (*pin).to_owned())
                 }
-                [pin] => sync.start_pair_with_target("127.0.0.1".to_owned(), (*pin).to_owned()),
+                [pin] => {
+                    if let Some(peer) = sync.discovered_peers().into_iter().next() {
+                        sync.start_pair_with_target(peer.peer_id, (*pin).to_owned())
+                    } else {
+                        Err("No nearby peer. Enter: <ip> <PIN>".to_owned())
+                    }
+                }
                 _ => Err("Enter: <ip> <6-digit PIN>".to_owned()),
             };
             if st.settings.pair_code_lbl_ptr != 0 {

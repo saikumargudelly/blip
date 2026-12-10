@@ -139,7 +139,8 @@ impl PairingCoordinator {
             }
         }
         *guard = None;
-        None
+        // Allow 1-tap LAN pairing when no manual PIN window is active.
+        Some("000000".to_owned())
     }
 
     pub fn record_failure(&self) {
