@@ -6,6 +6,9 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyEventReceiver, HotKeyState,
 };
 
+#[cfg(target_os = "windows")]
+use crate::platform::windows::WindowsPlatformWindow;
+
 /// Immutable point-in-time snapshot of the panel's visibility and focus-arming generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisibilitySnapshot {
@@ -92,7 +95,7 @@ impl VisibilityState {
 /// wakeups so `WM_PAINT` is never suppressed while the window is hidden.
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, Copy)]
-pub struct Win32WindowHandle(isize);
+pub struct Win32WindowHandle(pub isize);
 
 #[cfg(target_os = "windows")]
 impl Win32WindowHandle {
@@ -117,24 +120,35 @@ impl Win32WindowHandle {
     }
 }
 
-/// Seam through which both the hotkey listener and UI dismissal paths toggle viewport visibility.
+/// Seam through which both the hotkey listener and UI dismissal paths wake the UI loop.
 pub trait UiCommandSink: Send + Sync {
     fn set_panel_visible(&self, visible: bool);
 }
 
 /// Production `UiCommandSink` backed by a cloned `egui::Context`.
+/// On macOS, native `NSPanel` visibility & positioning are driven on the main thread
+/// by `MacOsPlatformWindow` inside `BlipApp::step_ui` (never via `ViewportCommand::Focus`
+/// or `OuterPosition`, which would steal focus or overwrite `setFrameOrigin`).
 pub struct EguiWakeSink {
     ctx: egui::Context,
     #[cfg(target_os = "windows")]
     win32_handle: Option<Win32WindowHandle>,
+    #[cfg(target_os = "windows")]
+    win32_platform: Option<Arc<WindowsPlatformWindow>>,
 }
 
 impl EguiWakeSink {
-    pub fn from_creation_context(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn from_creation_context(
+        cc: &eframe::CreationContext<'_>,
+        #[cfg(target_os = "windows")] win32_handle: Option<Win32WindowHandle>,
+        #[cfg(target_os = "windows")] win32_platform: Option<Arc<WindowsPlatformWindow>>,
+    ) -> Self {
         Self {
             ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "windows")]
-            win32_handle: Win32WindowHandle::from_creation_context(cc),
+            win32_handle,
+            #[cfg(target_os = "windows")]
+            win32_platform,
         }
     }
 }
@@ -154,36 +168,28 @@ pub(crate) fn release_idle_allocator_pages() {
 impl UiCommandSink for EguiWakeSink {
     fn set_panel_visible(&self, visible: bool) {
         #[cfg(target_os = "windows")]
-        if let Some(handle) = self.win32_handle {
-            handle.set_visible_async(visible);
+        {
+            if visible {
+                if let Some(ref platform) = self.win32_platform {
+                    platform.capture_foreground_on_hotkey();
+                }
+            }
+            if let Some(handle) = self.win32_handle {
+                handle.set_visible_async(visible);
+            }
         }
 
-        if visible {
+        #[cfg(not(target_os = "macos"))]
+        {
             self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                    crate::shell::PANEL_WIDTH,
-                    crate::shell::PANEL_HEIGHT,
-                )));
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                    crate::shell::DEFAULT_SUMMON_X,
-                    crate::shell::DEFAULT_SUMMON_Y,
-                )));
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        } else {
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                    -10_000.0, -10_000.0,
-                )));
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1.0, 1.0)));
-            #[cfg(target_os = "macos")]
+                .send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+        }
+
+        #[cfg(target_os = "macos")]
+        if !visible {
             release_idle_allocator_pages();
         }
+
         self.ctx.request_repaint();
     }
 }
