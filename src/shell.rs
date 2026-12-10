@@ -711,6 +711,17 @@ impl BlipApp {
                 if toggle_prefs {
                     self.set_preferences_open(ctx, !self.show_preferences);
                 }
+                if !self.show_preferences && self.picker.filtered_len() > 0 {
+                    let cur_h = ctx
+                        .input(|i| i.viewport().inner_rect.map(|r| r.height()))
+                        .unwrap_or(PANEL_HEIGHT);
+                    if cur_h < 240.0 {
+                        let w = self.picker_size.x.max(PANEL_WIDTH);
+                        let h = self.picker_size.y.max(PANEL_HEIGHT);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+                        self.platform.reclamp_to_screen(w, h);
+                    }
+                }
 
                 let header_rect = header_frame_resp.response.rect;
                 let drag_right_edge = right_icons_left_x.min(header_rect.right());
