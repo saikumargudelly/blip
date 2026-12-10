@@ -74,14 +74,19 @@ pub fn glass_panel_frame(dark_mode: bool, has_native_backdrop: bool) -> egui::Fr
     } else {
         egui::Color32::from_rgba_unmultiplied(245, 246, 250, 232)
     };
-    let rim = if dark_mode {
-        egui::Color32::from_white_alpha(30)
+    let stroke = if has_native_backdrop {
+        egui::Stroke::NONE
     } else {
-        egui::Color32::from_black_alpha(32)
+        let rim = if dark_mode {
+            egui::Color32::from_white_alpha(30)
+        } else {
+            egui::Color32::from_black_alpha(32)
+        };
+        egui::Stroke::new(1.0_f32, rim)
     };
     egui::Frame {
         fill,
-        stroke: egui::Stroke::new(1.0_f32, rim),
+        stroke,
         rounding: egui::Rounding::same(GLASS_CORNER_RADIUS),
         inner_margin: egui::Margin::same(12.0),
         ..Default::default()
@@ -377,10 +382,15 @@ impl BlipApp {
             let _ = self.picker.load_from_store(&self.store, &self.query);
             self.cached_db_count = self.store.count().unwrap_or(0);
             self.refresh_trusted_peers();
-            let (w, h) = ctx
+            let (w, mut h) = ctx
                 .input(|i| i.viewport().inner_rect.map(|r| (r.width(), r.height())))
                 .filter(|(w, h)| *w >= 200.0 && *h >= 200.0)
                 .unwrap_or_else(|| self.active_panel_dimensions());
+            if self.picker.filtered_entries().next().is_none() {
+                h = 180.0;
+            } else if h < 220.0 {
+                h = PANEL_HEIGHT;
+            }
             self.platform.show_near_cursor(w, h, ctx.pixels_per_point());
         } else if self
             .sync_handle
@@ -558,6 +568,7 @@ impl BlipApp {
                 let mut text_edit_rect = egui::Rect::NOTHING;
                 let mut right_icons_left_x = f32::INFINITY;
                 let mut toggle_prefs = false;
+                let mut clear_clicked = false;
                 let header_frame_resp = egui::Frame::none()
                     .inner_margin(egui::Margin::same(8.0))
                     .show(ui, |ui| {
@@ -627,7 +638,7 @@ impl BlipApp {
                                         .color(palette.text_muted),
                                 );
                                 ui.add_space(8.0);
-                                let search_width = (ui.available_width() - 28.0).max(80.0);
+                                let search_width = (ui.available_width() - 52.0).max(80.0);
                                 let response = ui.add(
                                     egui::TextEdit::singleline(&mut self.query)
                                         .id(search_id)
@@ -663,13 +674,37 @@ impl BlipApp {
                                         if gear_btn.clicked() {
                                             toggle_prefs = true;
                                         }
-                                        right_icons_left_x = gear_btn.rect.left();
+                                        ui.add_space(6.0);
+                                        let trash_svg = egui::Image::from_bytes(
+                                            "bytes://trash.svg",
+                                            include_bytes!("../assets/trash.svg"),
+                                        )
+                                        .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                        .tint(palette.text_muted);
+                                        let trash_btn = ui
+                                            .add(egui::Button::image(trash_svg).frame(false))
+                                            .on_hover_text("Clear clipboard & history")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if trash_btn.clicked() {
+                                            clear_clicked = true;
+                                        }
+                                        right_icons_left_x = trash_btn.rect.left();
                                     },
                                 );
                             }
                         });
                     });
 
+                if clear_clicked {
+                    self.clear_clipboard_and_history();
+                    let w = ctx
+                        .input(|i| i.viewport().inner_rect.map(|r| r.width()))
+                        .filter(|w| *w >= 200.0)
+                        .unwrap_or(PANEL_WIDTH);
+                    let empty_h = 180.0;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, empty_h)));
+                    self.platform.reclamp_to_screen(w, empty_h);
+                }
                 if toggle_prefs {
                     self.set_preferences_open(ctx, !self.show_preferences);
                 }
@@ -739,6 +774,16 @@ impl BlipApp {
                 if self.show_preferences {
                     self.render_preferences_body(ui, list_height, dark_mode, &palette);
                 } else if self.picker.filtered_entries().next().is_none() {
+                    if let Some((w, h)) =
+                        ctx.input(|i| i.viewport().inner_rect.map(|r| (r.width(), r.height())))
+                    {
+                        if h > 200.0 && self.query.is_empty() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                                w, 180.0,
+                            )));
+                            self.platform.reclamp_to_screen(w, 180.0);
+                        }
+                    }
                     let empty_color = if dark_mode {
                         egui::Color32::from_white_alpha(80)
                     } else {
@@ -1490,7 +1535,7 @@ impl BlipApp {
                 ui.vertical(|ui| {
                     let mut paste_auto = self.config.paste_automatically;
                     if ui
-                        .checkbox(&mut paste_auto, "Paste automatically on Enter")
+                        .checkbox(&mut paste_auto, "Paste on Enter")
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .changed()
                     {
@@ -1501,7 +1546,7 @@ impl BlipApp {
                     }
                     let mut show_nums = self.config.show_quick_paste_numbers;
                     if ui
-                        .checkbox(&mut show_nums, "Show quick-paste numbers (⌘1 - ⌘9)")
+                        .checkbox(&mut show_nums, "Quick-paste (⌘1 - ⌘9)")
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .changed()
                     {
@@ -1567,17 +1612,6 @@ impl BlipApp {
                         .color(palette.text_primary),
                 );
                 ui.end_row();
-
-                Self::render_grid_label(ui, "Reset:", palette);
-                if ui
-                    .button("Clear All History")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.clear_clipboard_and_history();
-                    self.cached_db_count = self.store.count().unwrap_or(0);
-                }
-                ui.end_row();
             });
     }
 
@@ -1589,7 +1623,7 @@ impl BlipApp {
                 Self::render_grid_label(ui, "Menu Bar:", palette);
                 let mut show_menu = self.config.show_menu_bar_icon;
                 if ui
-                    .checkbox(&mut show_menu, "Show menu bar icon (macOS)")
+                    .checkbox(&mut show_menu, "Show menu bar icon")
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .changed()
                 {
@@ -1602,7 +1636,7 @@ impl BlipApp {
                 Self::render_grid_label(ui, "Footer:", palette);
                 let mut show_footer = self.config.show_sync_footer;
                 if ui
-                    .checkbox(&mut show_footer, "Show bottom sync footer")
+                    .checkbox(&mut show_footer, "Show sync footer")
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .changed()
                 {
@@ -2068,7 +2102,7 @@ mod tests {
 
         assert_eq!(
             platform.recorded(),
-            vec!["hide:restore=false", "show:340x520"]
+            vec!["hide:restore=false", "show:340x180"]
         );
         assert!(ctx.memory(|m| m.has_focus(egui::Id::new(SEARCH_INPUT_ID))));
     }
@@ -2138,12 +2172,12 @@ mod tests {
             platform.recorded(),
             vec![
                 "hide:restore=false",
-                "show:340x520",
+                "show:340x180",
                 "hide:restore=true",
-                "show:340x520",
+                "show:340x180",
                 "clear_fg",
                 "hide:restore=false",
-                "show:340x520",
+                "show:340x180",
                 "hide:restore=true",
             ]
         );
@@ -2263,10 +2297,7 @@ mod tests {
         assert_eq!(frame.fill, egui::Color32::TRANSPARENT);
         assert_eq!(frame.rounding, egui::Rounding::same(12.0));
         assert_eq!(frame.inner_margin, egui::Margin::same(12.0));
-        assert_eq!(
-            frame.stroke,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(30))
-        );
+        assert_eq!(frame.stroke, egui::Stroke::NONE);
 
         assert_eq!(
             glass_row_fill(true, true, false),
