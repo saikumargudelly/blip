@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+use objc2_foundation::ns_string;
 
 use crate::db::MAX_ENTRY_BYTES;
 
@@ -64,7 +65,10 @@ fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool) 
                 }
             }
 
-            let maybe_ns_str = pb.stringForType(NSPasteboardTypeString);
+            let maybe_ns_str = pb
+                .stringForType(NSPasteboardTypeString)
+                .or_else(|| pb.stringForType(ns_string!("public.url")))
+                .or_else(|| pb.stringForType(ns_string!("NSStringPboardType")));
             // TOCTOU guard: if pasteboard mutated mid-read, abort without persisting stale/mixed state.
             if pb.changeCount() != current_count {
                 return;
