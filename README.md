@@ -58,10 +58,15 @@ You can pair from the **Preferences -> LAN Sync** tab (or the bottom footer's **
 ## Installation
 
 ### Download Prebuilt Releases (`v0.1.0`+)
-1. Download the archive for your platform from the **GitHub Releases** page:
+1. Download the archive for your platform from the **GitHub Releases** page (and verify against the `.sha256` checksums):
    - **macOS (Apple Silicon):** `Blip-macos-aarch64.zip` (extract `Blip.app` into `/Applications`)
    - **Windows (x64):** `blip.exe`
-2. **macOS Accessibility Permissions:** On first launch, Blip checks `AXIsProcessTrustedWithOptions`. If Accessibility access has not been granted yet, Blip alerts you and opens **System Settings -> Privacy & Security -> Accessibility** (or **Device Control and Data Access**). Toggle **Blip** on and relaunch so `Cmd + V` paste simulation works across apps.
+2. **macOS Gatekeeper Quarantine (First Launch):** Because Blip is an independent open-source build without a paid Apple Developer ID certificate, macOS quarantines browser downloads on first launch. Clear quarantine with:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Blip.app
+   ```
+   *(Or open **System Settings -> Privacy & Security -> Open Anyway**.)*
+3. **macOS Accessibility Permissions:** On first launch, Blip checks `AXIsProcessTrustedWithOptions`. If Accessibility access has not been granted yet, Blip alerts you and opens **System Settings -> Privacy & Security -> Accessibility** (or **Device Control and Data Access**). Toggle **Blip** on and relaunch so `Cmd + V` paste simulation works across apps.
 
 ### Build from Source
 ```bash

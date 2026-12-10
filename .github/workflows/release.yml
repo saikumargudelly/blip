@@ -40,8 +40,11 @@ jobs:
         run: |
           cargo install cargo-bundle --locked
           cargo bundle --release --target aarch64-apple-darwin
+          codesign --force --deep --sign - target/aarch64-apple-darwin/release/bundle/osx/Blip.app
           cd target/aarch64-apple-darwin/release/bundle/osx
-          zip -r -y "${{ github.workspace }}/Blip-macos-aarch64.zip" Blip.app
+          /usr/bin/ditto -c -k --keepParent Blip.app "${{ github.workspace }}/Blip-macos-aarch64.zip"
+          cd "${{ github.workspace }}"
+          shasum -a 256 Blip-macos-aarch64.zip > Blip-macos-aarch64.zip.sha256
 
       - name: Build Windows binary
         if: matrix.os == 'windows-latest'
@@ -49,10 +52,14 @@ jobs:
         run: |
           cargo build --release --target x86_64-pc-windows-msvc
           Copy-Item target/x86_64-pc-windows-msvc/release/blip.exe "${{ github.workspace }}/blip.exe"
+          $hash = (Get-FileHash "${{ github.workspace }}/blip.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  blip.exe" | Set-Content -Encoding ascii "${{ github.workspace }}/blip.exe.sha256"
 
       - name: Upload release artifacts
         uses: softprops/action-gh-release@v2
         with:
           files: |
             Blip-macos-aarch64.zip
+            Blip-macos-aarch64.zip.sha256
             blip.exe
+            blip.exe.sha256
