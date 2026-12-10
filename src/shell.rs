@@ -718,8 +718,8 @@ impl BlipApp {
                         .input(|i| i.viewport().inner_rect.map(|r| r.height()))
                         .unwrap_or(PANEL_HEIGHT);
                     if cur_h < 240.0 {
-                        let w = self.picker_size.x.max(PANEL_WIDTH);
-                        let h = self.picker_size.y.max(PANEL_HEIGHT);
+                        let w = PANEL_WIDTH;
+                        let h = PANEL_HEIGHT;
                         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
                         self.platform.reclamp_to_screen(w, h);
                     }
