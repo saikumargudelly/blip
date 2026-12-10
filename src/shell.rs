@@ -568,7 +568,7 @@ impl BlipApp {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 ui.visuals_mut().widgets.noninteractive.bg_fill = egui::Color32::TRANSPARENT;
                 #[cfg(target_os = "windows")]
-                ui.add_space(32.0);
+                ui.add_space(24.0);
 
                 let mut text_edit_rect = egui::Rect::NOTHING;
                 let mut right_icons_left_x = f32::INFINITY;
