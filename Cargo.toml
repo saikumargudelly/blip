@@ -1,0 +1,49 @@
+[package]
+name = "blip"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight keyboard-driven clipboard manager and LAN sync utility"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.29"
+winit = { version = "0.30.5", default-features = false, features = ["rwh_06"] }
+raw-window-handle = "0.6"
+global-hotkey = "0.5"
+arboard = { version = "3.4", default-features = false }
+enigo = "0.2"
+rusqlite = { version = "0.31", features = ["bundled"] }
+nucleo-matcher = "0.3"
+blake2 = "0.10"
+mdns-sd = "0.22"
+tokio = { version = "1.37", features = ["full"] }
+spake2 = "0.4"
+snow = "0.9"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
+objc2-foundation = "0.2"
+objc2-app-kit = { version = "0.2", features = [
+    "NSApplication",
+    "NSEvent",
+    "NSPanel",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.57", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
