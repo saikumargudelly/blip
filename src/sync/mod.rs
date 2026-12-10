@@ -266,8 +266,9 @@ fn decode_pair_msg(bytes: &[u8], expect_mac: bool) -> Result<DecodedPairMsg<'_>,
     off += 64;
     let name_len = bytes[off] as usize;
     off += 1;
-    if bytes.len() < off + name_len + if expect_mac { 32 } else { 0 } {
-        return Err("truncated pair name/mac".to_owned());
+    let expected_len = off + name_len + if expect_mac { 32 } else { 0 };
+    if bytes.len() != expected_len {
+        return Err("invalid pair message length".to_owned());
     }
     let name = String::from_utf8(bytes[off..off + name_len].to_vec())
         .map_err(|_| "invalid utf-8 peer name".to_owned())?;
@@ -372,7 +373,45 @@ async fn read_noise_chunked(
     Ok(out)
 }
 
-/// Initiates SPAKE2 PIN pairing (`MODE_PAIR`) against `addr` and persists the verified peer.
+fn build_noise_auth_proof(local_identity: &SigningKey, noise_static_pub: &[u8]) -> Vec<u8> {
+    let local_pub = local_identity.verifying_key().to_bytes();
+    let sig = local_identity
+        .sign(&noise_auth_message(noise_static_pub))
+        .to_bytes();
+    let mut auth_payload = Vec::with_capacity(96);
+    auth_payload.extend_from_slice(&local_pub);
+    auth_payload.extend_from_slice(&sig);
+    auth_payload
+}
+
+fn verify_noise_auth_proof(
+    peer_auth: &[u8],
+    remote_noise_static: &[u8],
+    store: &Arc<Mutex<ClipboardStore>>,
+) -> Result<(), String> {
+    if peer_auth.len() != 96 {
+        return Err("invalid peer auth frame".to_owned());
+    }
+    let peer_pub: [u8; 32] = peer_auth[0..32].try_into().map_err(|_| "bad pk")?;
+    let peer_sig: [u8; 64] = peer_auth[32..96].try_into().map_err(|_| "bad sig")?;
+    let peer_id = verify_peer_identity_proof(
+        &peer_pub,
+        &peer_sig,
+        &noise_auth_message(remote_noise_static),
+    )?;
+    if store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_trusted_peer_key(&peer_id)?
+        != Some(peer_pub)
+    {
+        return Err("untrusted remote peer".to_owned());
+    }
+    Ok(())
+}
+
+/// Initiates SPAKE2 PIN pairing (`MODE_PAIR`) against `addr` and persists the verified peer
+/// within a strict single `IO_TIMEOUT` (`5s`) bound.
 pub async fn pair_with_peer_addr(
     addr: SocketAddr,
     pin: &str,
@@ -380,48 +419,51 @@ pub async fn pair_with_peer_addr(
     local_name: &str,
     store: &Arc<Mutex<ClipboardStore>>,
 ) -> Result<String, String> {
-    let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| "connect timed out".to_owned())?
-        .map_err(|e| format!("connect failed: {e}"))?;
+    tokio::time::timeout(IO_TIMEOUT, async {
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("connect failed: {e}"))?;
 
-    write_frame(&mut stream, &[MODE_PAIR]).await?;
+        write_frame(&mut stream, &[MODE_PAIR]).await?;
 
-    let (spake_state, msg_a) = Spake2::<Ed25519Group>::start_a(
-        &Password::new(pin.as_bytes()),
-        &Identity::new(SPAKE_ID_INITIATOR),
-        &Identity::new(SPAKE_ID_RESPONDER),
-    );
+        let (spake_state, msg_a) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(pin.as_bytes()),
+            &Identity::new(SPAKE_ID_INITIATOR),
+            &Identity::new(SPAKE_ID_RESPONDER),
+        );
 
-    let local_pub = local_identity.verifying_key().to_bytes();
-    let sig_a = local_identity.sign(&pair_sig_message(&msg_a)).to_bytes();
-    let frame_a = encode_pair_msg(&msg_a, &local_pub, &sig_a, local_name, None);
-    write_frame(&mut stream, &frame_a).await?;
+        let local_pub = local_identity.verifying_key().to_bytes();
+        let sig_a = local_identity.sign(&pair_sig_message(&msg_a)).to_bytes();
+        let frame_a = encode_pair_msg(&msg_a, &local_pub, &sig_a, local_name, None);
+        write_frame(&mut stream, &frame_a).await?;
 
-    let frame_b = read_frame(&mut stream, 4096).await?;
-    let dec_b = decode_pair_msg(&frame_b, true)?;
-    let peer_id = verify_peer_identity_proof(
-        &dec_b.pubkey,
-        &dec_b.sig,
-        &pair_sig_message(dec_b.spake_msg),
-    )?;
+        let frame_b = read_frame(&mut stream, 4096).await?;
+        let dec_b = decode_pair_msg(&frame_b, true)?;
+        let peer_id = verify_peer_identity_proof(
+            &dec_b.pubkey,
+            &dec_b.sig,
+            &pair_sig_message(dec_b.spake_msg),
+        )?;
 
-    let shared_key = spake_state
-        .finish(dec_b.spake_msg)
-        .map_err(|e| format!("SPAKE2 finish failed: {e:?}"))?;
-    let expected_mac_b = compute_pair_mac(&shared_key, b"b", &dec_b.pubkey, &dec_b.name);
-    if dec_b.mac != Some(expected_mac_b) {
-        return Err("pairing PIN verification failed".to_owned());
-    }
+        let shared_key = spake_state
+            .finish(dec_b.spake_msg)
+            .map_err(|e| format!("SPAKE2 finish failed: {e:?}"))?;
+        let expected_mac_b = compute_pair_mac(&shared_key, b"b", &dec_b.pubkey, &dec_b.name);
+        if dec_b.mac != Some(expected_mac_b) {
+            return Err("pairing PIN verification failed".to_owned());
+        }
 
-    let mac_a = compute_pair_mac(&shared_key, b"a", &local_pub, local_name);
-    write_frame(&mut stream, &mac_a).await?;
+        let mac_a = compute_pair_mac(&shared_key, b"a", &local_pub, local_name);
+        write_frame(&mut stream, &mac_a).await?;
 
-    store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .upsert_trusted_peer(&peer_id, &dec_b.name, &dec_b.pubkey, now_epoch_ms())?;
-    Ok(dec_b.name)
+        store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upsert_trusted_peer(&peer_id, &dec_b.name, &dec_b.pubkey, now_epoch_ms())?;
+        Ok(dec_b.name)
+    })
+    .await
+    .map_err(|_| "pairing timed out".to_owned())?
 }
 
 /// Sends a single clipboard payload to `addr` over `Noise_XX` with mutual `ed25519` authentication.
@@ -478,30 +520,11 @@ pub async fn send_clipboard_entry_noise(
         .map_err(|e| format!("noise transport transition failed: {e}"))?;
 
     // Exchange and verify ed25519 identity proofs bound to Noise static keys.
-    let local_pub = local_identity.verifying_key().to_bytes();
-    let sig = local_identity
-        .sign(&noise_auth_message(&keypair.public))
-        .to_bytes();
-    let mut auth_payload = Vec::with_capacity(96);
-    auth_payload.extend_from_slice(&local_pub);
-    auth_payload.extend_from_slice(&sig);
+    let auth_payload = build_noise_auth_proof(local_identity, &keypair.public);
     write_noise_chunked(&mut stream, &mut transport, &auth_payload).await?;
 
     let peer_auth = read_noise_chunked(&mut stream, &mut transport, 256).await?;
-    if peer_auth.len() != 96 {
-        return Err("invalid peer auth frame".to_owned());
-    }
-    let peer_pub: [u8; 32] = peer_auth[0..32].try_into().map_err(|_| "bad pk")?;
-    let peer_sig: [u8; 64] = peer_auth[32..96].try_into().map_err(|_| "bad sig")?;
-    let peer_id =
-        verify_peer_identity_proof(&peer_pub, &peer_sig, &noise_auth_message(&remote_static))?;
-    let trusted = store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_trusted_peer_key(&peer_id)?;
-    if trusted != Some(peer_pub) {
-        return Err("untrusted remote peer".to_owned());
-    }
+    verify_noise_auth_proof(&peer_auth, &remote_static, store)?;
 
     write_noise_chunked(&mut stream, &mut transport, content.as_bytes()).await?;
     Ok(())
@@ -550,7 +573,13 @@ pub async fn handle_inbound_connection(
             let frame_b = encode_pair_msg(&msg_b, &local_pub, &sig_b, local_name, Some(&mac_b));
             write_frame(&mut stream, &frame_b).await?;
 
-            let mac_a = read_frame(&mut stream, 64).await?;
+            let mac_a = match read_frame(&mut stream, 64).await {
+                Ok(m) => m,
+                Err(e) => {
+                    pairing.record_failure();
+                    return Err(e);
+                }
+            };
             let expected_mac_a = compute_pair_mac(&shared_key, b"a", &dec_a.pubkey, &dec_a.name);
             if mac_a.as_slice() != expected_mac_a {
                 pairing.record_failure();
@@ -602,32 +631,9 @@ pub async fn handle_inbound_connection(
                 .map_err(|e| format!("noise transport transition failed: {e}"))?;
 
             let peer_auth = read_noise_chunked(&mut stream, &mut transport, 256).await?;
-            if peer_auth.len() != 96 {
-                return Err("invalid initiator auth frame".to_owned());
-            }
-            let peer_pub: [u8; 32] = peer_auth[0..32].try_into().map_err(|_| "bad pk")?;
-            let peer_sig: [u8; 64] = peer_auth[32..96].try_into().map_err(|_| "bad sig")?;
-            let peer_id = verify_peer_identity_proof(
-                &peer_pub,
-                &peer_sig,
-                &noise_auth_message(&remote_static),
-            )?;
-            if store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_trusted_peer_key(&peer_id)?
-                != Some(peer_pub)
-            {
-                return Err("untrusted peer connection rejected".to_owned());
-            }
+            verify_noise_auth_proof(&peer_auth, &remote_static, store)?;
 
-            let local_pub = local_identity.verifying_key().to_bytes();
-            let sig = local_identity
-                .sign(&noise_auth_message(&keypair.public))
-                .to_bytes();
-            let mut auth_payload = Vec::with_capacity(96);
-            auth_payload.extend_from_slice(&local_pub);
-            auth_payload.extend_from_slice(&sig);
+            let auth_payload = build_noise_auth_proof(local_identity, &keypair.public);
             write_noise_chunked(&mut stream, &mut transport, &auth_payload).await?;
 
             let raw_payload =
@@ -666,16 +672,13 @@ pub struct SyncHandle {
     pairing: Arc<PairingCoordinator>,
     discovered: Arc<Mutex<HashMap<String, DiscoveredPeer>>>,
     remote_dirty: Arc<AtomicBool>,
+    pending_status: Arc<Mutex<Option<String>>>,
     local_peer_id: String,
     local_name: String,
 }
 
 enum SyncCommand {
-    PairTarget {
-        target: String,
-        pin: String,
-        result_tx: std::sync::mpsc::Sender<Result<String, String>>,
-    },
+    PairTarget { target: String, pin: String },
     Shutdown,
 }
 
@@ -689,17 +692,18 @@ impl SyncHandle {
         (self.local_name.clone(), pin)
     }
 
-    pub fn pair_with_target(&self, target: String, pin: String) -> Result<String, String> {
-        let (tx, rx) = std::sync::mpsc::channel();
+    /// Dispatches asynchronous SPAKE2 pairing without blocking the UI thread.
+    pub fn start_pair_with_target(&self, target: String, pin: String) -> Result<(), String> {
         self.cmd_tx
-            .try_send(SyncCommand::PairTarget {
-                target,
-                pin,
-                result_tx: tx,
-            })
-            .map_err(|_| "sync service busy".to_owned())?;
-        rx.recv_timeout(IO_TIMEOUT + Duration::from_secs(1))
-            .map_err(|_| "pairing timed out".to_owned())?
+            .try_send(SyncCommand::PairTarget { target, pin })
+            .map_err(|_| "sync service busy".to_owned())
+    }
+
+    pub fn take_status_message(&self) -> Option<String> {
+        self.pending_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn discovered_peers(&self) -> Vec<DiscoveredPeer> {
@@ -725,10 +729,22 @@ pub struct SyncGuard {
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
+struct SyncActorConfig {
+    db_path: PathBuf,
+    identity: SigningKey,
+    local_peer_id: String,
+    local_name: String,
+    pairing: Arc<PairingCoordinator>,
+    discovered: Arc<Mutex<HashMap<String, DiscoveredPeer>>>,
+    remote_dirty: Arc<AtomicBool>,
+    pending_status: Arc<Mutex<Option<String>>>,
+    on_ui_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
 impl SyncGuard {
     pub fn start(
         db_path: PathBuf,
-        on_remote_insert: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_ui_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, String> {
         let store = ClipboardStore::open(&db_path)?;
         let identity = load_or_create_identity(&store)?;
@@ -744,6 +760,7 @@ impl SyncGuard {
         let pairing = Arc::new(PairingCoordinator::new());
         let discovered = Arc::new(Mutex::new(HashMap::new()));
         let remote_dirty = Arc::new(AtomicBool::new(false));
+        let pending_status = Arc::new(Mutex::new(None));
 
         let handle = SyncHandle {
             local_tx,
@@ -751,32 +768,33 @@ impl SyncGuard {
             pairing: Arc::clone(&pairing),
             discovered: Arc::clone(&discovered),
             remote_dirty: Arc::clone(&remote_dirty),
+            pending_status: Arc::clone(&pending_status),
             local_peer_id: local_peer_id.clone(),
             local_name: local_name.clone(),
+        };
+
+        let cfg = SyncActorConfig {
+            db_path,
+            identity,
+            local_peer_id,
+            local_name,
+            pairing,
+            discovered,
+            remote_dirty,
+            pending_status,
+            on_ui_wake,
         };
 
         let join_handle = std::thread::Builder::new()
             .name("blip-sync".to_owned())
             .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 else {
                     return;
                 };
-                rt.block_on(run_sync_actor(
-                    db_path,
-                    identity,
-                    local_peer_id,
-                    local_name,
-                    pairing,
-                    discovered,
-                    remote_dirty,
-                    on_remote_insert,
-                    local_rx,
-                    cmd_rx,
-                ));
+                rt.block_on(run_sync_actor(cfg, local_rx, cmd_rx));
             })
             .map_err(|e| format!("failed to spawn blip-sync thread: {e}"))?;
 
@@ -800,16 +818,8 @@ impl Drop for SyncGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_sync_actor(
-    db_path: PathBuf,
-    identity: SigningKey,
-    local_peer_id: String,
-    local_name: String,
-    pairing: Arc<PairingCoordinator>,
-    discovered: Arc<Mutex<HashMap<String, DiscoveredPeer>>>,
-    remote_dirty: Arc<AtomicBool>,
-    on_remote_insert: Option<Arc<dyn Fn() + Send + Sync>>,
+    cfg: SyncActorConfig,
     mut local_rx: mpsc::Receiver<String>,
     mut cmd_rx: mpsc::Receiver<SyncCommand>,
 ) {
@@ -820,14 +830,14 @@ async fn run_sync_actor(
 
     let mdns = ServiceDaemon::new().ok();
     if let Some(ref daemon) = mdns {
-        let host = format!("{local_peer_id}.local.");
+        let host = format!("{}.local.", cfg.local_peer_id);
         let props = [
-            ("peer_id", local_peer_id.as_str()),
-            ("name", local_name.as_str()),
+            ("peer_id", cfg.local_peer_id.as_str()),
+            ("name", cfg.local_name.as_str()),
         ];
         if let Ok(info) = ServiceInfo::new(
             MDNS_SERVICE_TYPE,
-            &local_peer_id,
+            &cfg.local_peer_id,
             &host,
             "",
             port,
@@ -836,8 +846,8 @@ async fn run_sync_actor(
             let _ = daemon.register(info.enable_addr_auto());
         }
         if let Ok(browse_rx) = daemon.browse(MDNS_SERVICE_TYPE) {
-            let discovered_mdns = Arc::clone(&discovered);
-            let self_id = local_peer_id.clone();
+            let discovered_mdns = Arc::clone(&cfg.discovered);
+            let self_id = cfg.local_peer_id.clone();
             tokio::spawn(async move {
                 while let Ok(event) = browse_rx.recv_async().await {
                     match event {
@@ -885,12 +895,12 @@ async fn run_sync_actor(
         tokio::select! {
             accept_res = listener.accept() => {
                 if let Ok((stream, _)) = accept_res {
-                    let db_p = db_path.clone();
-                    let id_c = identity.clone();
-                    let name_c = local_name.clone();
-                    let pair_c = Arc::clone(&pairing);
-                    let dirty_c = Arc::clone(&remote_dirty);
-                    let cb_c = on_remote_insert.clone();
+                    let db_p = cfg.db_path.clone();
+                    let id_c = cfg.identity.clone();
+                    let name_c = cfg.local_name.clone();
+                    let pair_c = Arc::clone(&cfg.pairing);
+                    let dirty_c = Arc::clone(&cfg.remote_dirty);
+                    let cb_c = cfg.on_ui_wake.clone();
                     tokio::spawn(async move {
                         let Ok(store) = ClipboardStore::open(&db_p) else { return; };
                         let store_arc = Arc::new(Mutex::new(store));
@@ -907,15 +917,16 @@ async fn run_sync_actor(
                 }
             }
             Some(text) = local_rx.recv() => {
-                let peers: Vec<DiscoveredPeer> = discovered
+                let peers: Vec<DiscoveredPeer> = cfg
+                    .discovered
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .values()
                     .cloned()
                     .collect();
                 for peer in peers {
-                    let db_p = db_path.clone();
-                    let id_c = identity.clone();
+                    let db_p = cfg.db_path.clone();
+                    let id_c = cfg.identity.clone();
                     let payload = text.clone();
                     tokio::spawn(async move {
                         let Ok(store) = ClipboardStore::open(&db_p) else { return; };
@@ -929,23 +940,31 @@ async fn run_sync_actor(
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
-                    SyncCommand::PairTarget { target, pin, result_tx } => {
-                        let resolved_addr = resolve_pair_target(&target, &discovered);
-                        let db_p = db_path.clone();
-                        let id_c = identity.clone();
-                        let name_c = local_name.clone();
+                    SyncCommand::PairTarget { target, pin } => {
+                        let resolved_addr = resolve_pair_target(&target, &cfg.discovered);
+                        let db_p = cfg.db_path.clone();
+                        let id_c = cfg.identity.clone();
+                        let name_c = cfg.local_name.clone();
+                        let status_c = Arc::clone(&cfg.pending_status);
+                        let wake_c = cfg.on_ui_wake.clone();
                         tokio::spawn(async move {
-                            let res = match resolved_addr {
+                            let msg = match resolved_addr {
                                 Some(addr) => match ClipboardStore::open(&db_p) {
                                     Ok(store) => {
                                         let store_arc = Arc::new(Mutex::new(store));
-                                        pair_with_peer_addr(addr, &pin, &id_c, &name_c, &store_arc).await
+                                        match pair_with_peer_addr(addr, &pin, &id_c, &name_c, &store_arc).await {
+                                            Ok(peer_name) => format!("Paired with '{peer_name}'"),
+                                            Err(err) => format!("Pairing failed: {err}"),
+                                        }
                                     }
-                                    Err(e) => Err(e),
+                                    Err(e) => format!("Pairing failed: {e}"),
                                 },
-                                None => Err(format!("peer '{target}' not found on LAN (use ip:port or discovered name)")),
+                                None => format!("Peer '{target}' not found on LAN (use ip:port or discovered name)"),
                             };
-                            let _ = result_tx.send(res);
+                            *status_c.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                            if let Some(cb) = wake_c {
+                                cb();
+                            }
                         });
                     }
                     SyncCommand::Shutdown => break,
@@ -1132,5 +1151,28 @@ mod tests {
             .unwrap();
         accept_task_4.await.unwrap();
         assert!(!dirty_b.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn resolve_pair_target_matches_ip_port_name_peer_id_and_bare_ip() {
+        let mut map = HashMap::new();
+        let addr: SocketAddr = "192.168.1.50:49152".parse().unwrap();
+        map.insert(
+            "abcd1234".to_owned(),
+            DiscoveredPeer {
+                peer_id: "abcd1234".to_owned(),
+                display_name: "WorkMac".to_owned(),
+                addr,
+            },
+        );
+        let discovered = Mutex::new(map);
+        assert_eq!(
+            resolve_pair_target("10.0.0.2:7777", &discovered),
+            Some("10.0.0.2:7777".parse().unwrap())
+        );
+        assert_eq!(resolve_pair_target("workmac", &discovered), Some(addr));
+        assert_eq!(resolve_pair_target("abcd1234", &discovered), Some(addr));
+        assert_eq!(resolve_pair_target("192.168.1.50", &discovered), Some(addr));
+        assert_eq!(resolve_pair_target("unknown", &discovered), None);
     }
 }

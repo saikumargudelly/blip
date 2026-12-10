@@ -198,6 +198,14 @@ impl BlipApp {
             let _ = self.picker.load_from_store(&self.store, &self.query);
         }
 
+        if let Some(msg) = self
+            .sync_handle
+            .as_ref()
+            .and_then(SyncHandle::take_status_message)
+        {
+            self.status_banner = Some(msg);
+        }
+
         let (
             escape_pressed,
             up,
@@ -314,8 +322,8 @@ impl BlipApp {
                 ));
             }
             SlashCommand::PairWithPeer { target, pin } => {
-                self.status_banner = Some(match sync.pair_with_target(target, pin) {
-                    Ok(peer_name) => format!("Paired with '{peer_name}'"),
+                self.status_banner = Some(match sync.start_pair_with_target(target, pin) {
+                    Ok(()) => "Pairing in progress…".to_owned(),
                     Err(err) => format!("Pairing failed: {err}"),
                 });
             }
