@@ -1262,18 +1262,12 @@ impl BlipApp {
                 egui::Frame::none()
                     .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                     .show(ui, |ui| {
-                        let tabs: [(PreferencesTab, &str, &str, &[u8]); 5] = [
+                        let tabs: [(PreferencesTab, &str, &str, &[u8]); 4] = [
                             (
                                 PreferencesTab::General,
                                 "General",
                                 "bytes://tab_gear.svg",
                                 include_bytes!("../assets/gear.svg"),
-                            ),
-                            (
-                                PreferencesTab::Storage,
-                                "Storage",
-                                "bytes://tab_db.svg",
-                                include_bytes!("../assets/database.svg"),
                             ),
                             (
                                 PreferencesTab::Appearance,
@@ -1282,20 +1276,20 @@ impl BlipApp {
                                 include_bytes!("../assets/sliders.svg"),
                             ),
                             (
-                                PreferencesTab::Ignore,
-                                "Ignore",
-                                "bytes://tab_ban.svg",
-                                include_bytes!("../assets/ban.svg"),
-                            ),
-                            (
                                 PreferencesTab::LanSync,
                                 "LAN Sync",
                                 "bytes://tab_wifi.svg",
                                 include_bytes!("../assets/wifi.svg"),
                             ),
+                            (
+                                PreferencesTab::Storage,
+                                "Storage",
+                                "bytes://tab_db.svg",
+                                include_bytes!("../assets/database.svg"),
+                            ),
                         ];
 
-                        ui.columns(5, |cols| {
+                        ui.columns(4, |cols| {
                             for (idx, (tab, label, uri, bytes)) in tabs.into_iter().enumerate() {
                                 let col_ui = &mut cols[idx];
                                 let selected = self.prefs_tab == tab;
