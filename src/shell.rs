@@ -309,15 +309,22 @@ mod tests {
         let _ = run_pass(&mut app, &ctx, esc_input);
         assert!(!visibility.is_visible());
 
-        // Session 2: summon, focus, then click outside (`focused = Some(false)`) -> must NOT restore prior hwnd (`restore=false`).
+        // Session 2: summon with unfocused wakeup frame first -> must NOT self-dismiss until focus is observed.
         assert!(visibility.toggle());
-        let _ = run_pass(&mut app, &ctx, focused_in.clone());
         let mut unfocused_in = egui::RawInput::default();
         unfocused_in
             .viewports
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .focused = Some(false);
+        let _ = run_pass(&mut app, &ctx, unfocused_in.clone());
+        assert!(
+            visibility.is_visible(),
+            "panel must NOT self-dismiss on unfocused wakeup frame"
+        );
+
+        // Once focus is acquired in Session 2, clicking outside (`focused = Some(false)`) -> must NOT restore prior hwnd (`restore=false`).
+        let _ = run_pass(&mut app, &ctx, focused_in.clone());
         let _ = run_pass(&mut app, &ctx, unfocused_in);
         assert!(!visibility.is_visible());
 

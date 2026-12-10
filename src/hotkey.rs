@@ -179,15 +179,15 @@ impl UiCommandSink for EguiWakeSink {
             }
         }
 
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::Visible(visible));
-        }
-
-        #[cfg(target_os = "macos")]
         if !visible {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            #[cfg(target_os = "macos")]
             release_idle_allocator_pages();
+        } else {
+            #[cfg(not(target_os = "macos"))]
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
 
         self.ctx.request_repaint();

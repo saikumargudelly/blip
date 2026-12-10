@@ -4,8 +4,8 @@
 
 **Blocked by:** 01: Core Cargo Manifest, Hidden `eframe` (`glow`) Shell, and Main/Background Hotkey Lifecycle
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] macOS `eframe` setup extracts `[ns_view window]` via `cc.window_handle()`, asserts `class_getInstanceSize` safety, mutates the window class via `object_setClass` to `BlipPanel` (`NSPanel` subclass returning `true` for `canBecomeKeyWindow`), and configures `NonactivatingPanel`, `CanJoinAllSpaces | FullScreenAuxiliary`, `NSStatusWindowLevel`, and `hidesOnDeactivate(false)`.
-- [ ] macOS positioning uses native AppKit `setFrameOrigin` clamped to the cursor screen's `visibleFrame` with zero `egui` Y-flip math; dismissal calls `orderOut` and polls `isKeyWindow == false`.
-- [ ] Windows hotkey wake records `GetForegroundWindow()`, computes monitor-clamped logical position from `GetCursorPos()` and `pixels_per_point`, shows and foregrounds Blip (using `AttachThreadInput` fallback if needed), and restores/polls `GetForegroundWindow() == stored_hwnd` (up to `100ms`) on hide.
+- [x] macOS `eframe` setup extracts `[ns_view window]` via `cc.window_handle()`, asserts `class_getInstanceSize` safety, mutates the window class via `object_setClass` to `BlipPanel` (`NSPanel` subclass returning `true` for `canBecomeKeyWindow`), and configures `NonactivatingPanel`, `CanJoinAllSpaces | FullScreenAuxiliary`, `NSStatusWindowLevel`, and `hidesOnDeactivate(false)`.
+- [x] macOS positioning uses native AppKit `setFrameOrigin` clamped to the cursor screen's `visibleFrame` with zero `egui` Y-flip math; dismissal calls `orderOut` and polls `isKeyWindow == false`.
+- [x] Windows hotkey wake records `GetForegroundWindow()`, computes monitor-clamped logical position from `GetCursorPos()` and `pixels_per_point`, shows and foregrounds Blip (using `AttachThreadInput` fallback if needed), and restores/polls `GetForegroundWindow() == stored_hwnd` (up to `100ms`) on hide.
