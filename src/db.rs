@@ -1,0 +1,346 @@
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use blake2::{Blake2s256, Digest};
+use rusqlite::{params, Connection};
+
+pub const MAX_ENTRY_BYTES: usize = 1024 * 1024;
+pub const MAX_HISTORY_ITEMS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryOrigin {
+    Local,
+    Remote,
+}
+
+impl EntryOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardEntry {
+    pub id: i64,
+    pub content_hash: String,
+    pub content: String,
+    pub copied_at_ms: i64,
+    pub origin: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOutcome {
+    Inserted,
+    SkippedEmpty,
+    SkippedTooLarge,
+}
+
+/// Computes the deterministic BLAKE2s-256 hex digest of clipboard text.
+pub fn hash_content(text: &str) -> String {
+    let mut hasher = Blake2s256::new();
+    hasher.update(text.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Returns current UNIX epoch milliseconds.
+pub fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Resolves the platform-native SQLite database path:
+/// - macOS: `~/Library/Application Support/blip/blip.db`
+/// - Windows: `%LOCALAPPDATA%\blip\blip.db`
+pub fn default_db_path() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| "HOME environment variable is not set".to_owned())?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("blip")
+            .join("blip.db"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| "LOCALAPPDATA environment variable is not set".to_owned())?;
+        Ok(PathBuf::from(local_app_data).join("blip").join("blip.db"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .ok_or_else(|| "HOME/XDG_DATA_HOME not set".to_owned())?;
+        Ok(data_home.join("blip").join("blip.db"))
+    }
+}
+
+/// Bounded 200-item SQLite clipboard history store.
+pub struct ClipboardStore {
+    conn: Connection,
+}
+
+impl ClipboardStore {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create db directory: {e}"))?;
+            }
+        }
+        let conn = Connection::open(path).map_err(|e| format!("failed to open sqlite db: {e}"))?;
+        Self::init_connection(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| format!("failed to open in-memory sqlite db: {e}"))?;
+        Self::init_connection(conn)
+    }
+
+    fn init_connection(conn: Connection) -> Result<Self, String> {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 2000;
+
+            CREATE TABLE IF NOT EXISTS entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content_hash TEXT NOT NULL UNIQUE,
+                content TEXT NOT NULL,
+                copied_at_ms INTEGER NOT NULL,
+                seq INTEGER NOT NULL DEFAULT 0,
+                origin TEXT NOT NULL DEFAULT 'local'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_entries_order
+                ON entries(copied_at_ms DESC, seq DESC, id DESC);
+
+            CREATE TRIGGER IF NOT EXISTS trg_entries_limit_200
+            AFTER INSERT ON entries
+            BEGIN
+                DELETE FROM entries
+                WHERE id NOT IN (
+                    SELECT id FROM entries
+                    ORDER BY copied_at_ms DESC, seq DESC, id DESC
+                    LIMIT 200
+                );
+            END;
+            ",
+        )
+        .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
+
+        Ok(Self { conn })
+    }
+
+    pub fn insert_entry(
+        &self,
+        content: &str,
+        copied_at_ms: i64,
+        origin: EntryOrigin,
+    ) -> Result<InsertOutcome, String> {
+        if content.is_empty() {
+            return Ok(InsertOutcome::SkippedEmpty);
+        }
+        if content.len() > MAX_ENTRY_BYTES {
+            return Ok(InsertOutcome::SkippedTooLarge);
+        }
+
+        let hash = hash_content(content);
+        let next_seq: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM entries", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| format!("failed to compute next seq: {e}"))?;
+
+        self.conn
+            .execute(
+                "INSERT INTO entries (content_hash, content, copied_at_ms, seq, origin)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(content_hash) DO UPDATE SET
+                     copied_at_ms = excluded.copied_at_ms,
+                     seq = excluded.seq,
+                     origin = excluded.origin",
+                params![hash, content, copied_at_ms, next_seq, origin.as_str()],
+            )
+            .map_err(|e| format!("failed to insert clipboard entry: {e}"))?;
+
+        Ok(InsertOutcome::Inserted)
+    }
+
+    pub fn list_recent(&self, limit: usize) -> Result<Vec<ClipboardEntry>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, content_hash, content, copied_at_ms, origin
+                 FROM entries
+                 ORDER BY copied_at_ms DESC, seq DESC, id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("failed to prepare list_recent: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(ClipboardEntry {
+                    id: r.get(0)?,
+                    content_hash: r.get(1)?,
+                    content: r.get(2)?,
+                    copied_at_ms: r.get(3)?,
+                    origin: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("failed to query list_recent: {e}"))?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|e| format!("failed to decode entry: {e}"))?);
+        }
+        Ok(items)
+    }
+
+    pub fn top_hash(&self) -> Result<Option<String>, String> {
+        use rusqlite::OptionalExtension as _;
+        self.conn
+            .query_row(
+                "SELECT content_hash FROM entries
+                 ORDER BY copied_at_ms DESC, seq DESC, id DESC
+                 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to query top_hash: {e}"))
+    }
+
+    pub fn count(&self) -> Result<usize, String> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+            .map_err(|e| format!("count failed: {e}"))?;
+        Ok(n as usize)
+    }
+
+    pub fn delete_by_id(&self, id: i64) -> Result<bool, String> {
+        let rows = self
+            .conn
+            .execute("DELETE FROM entries WHERE id = ?1", params![id])
+            .map_err(|e| format!("delete failed: {e}"))?;
+        Ok(rows > 0)
+    }
+
+    pub fn pragma_journal_mode(&self) -> Result<String, String> {
+        self.conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(|e| format!("pragma journal_mode failed: {e}"))
+    }
+
+    pub fn pragma_busy_timeout(&self) -> Result<i64, String> {
+        self.conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .map_err(|e| format!("pragma busy_timeout failed: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_db_path_resolves_native_blip_db_location() {
+        let path = default_db_path().expect("default_db_path succeeds");
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("blip.db"));
+        assert_eq!(
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("blip")
+        );
+    }
+
+    #[test]
+    fn store_enforces_wal_busy_timeout_and_200_item_trigger_limit() {
+        let dir = std::env::temp_dir().join(format!("blip_db_test_{}", std::process::id()));
+        let db_file = dir.join("nested").join("blip.db");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = ClipboardStore::open(&db_file).expect("open creates parent dirs and schema");
+        assert_eq!(store.pragma_journal_mode().unwrap().to_lowercase(), "wal");
+        assert_eq!(store.pragma_busy_timeout().unwrap(), 2000);
+
+        for i in 0..250 {
+            let outcome = store
+                .insert_entry(&format!("item-{i:03}"), 1_000 + i, EntryOrigin::Local)
+                .unwrap();
+            assert_eq!(outcome, InsertOutcome::Inserted);
+        }
+
+        assert_eq!(store.count().unwrap(), MAX_HISTORY_ITEMS);
+        let recent = store.list_recent(MAX_HISTORY_ITEMS).unwrap();
+        assert_eq!(recent.len(), 200);
+        assert_eq!(recent.first().unwrap().content, "item-249");
+        assert_eq!(recent.last().unwrap().content, "item-050");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_deduplicates_by_hash_and_bumps_recopied_item_to_top_even_in_same_ms() {
+        let store = ClipboardStore::open_in_memory().unwrap();
+        store
+            .insert_entry("alpha", 5_000, EntryOrigin::Local)
+            .unwrap();
+        store
+            .insert_entry("beta", 5_000, EntryOrigin::Local)
+            .unwrap();
+        // Re-copy "alpha" in the exact same millisecond (5_000); must bump above "beta".
+        store
+            .insert_entry("alpha", 5_000, EntryOrigin::Local)
+            .unwrap();
+
+        let recent = store.list_recent(10).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].content, "alpha");
+        assert_eq!(recent[1].content, "beta");
+        assert_eq!(store.top_hash().unwrap(), Some(hash_content("alpha")));
+    }
+
+    #[test]
+    fn store_rejects_empty_and_over_1mib_payloads() {
+        let store = ClipboardStore::open_in_memory().unwrap();
+        assert_eq!(
+            store.insert_entry("", 100, EntryOrigin::Local).unwrap(),
+            InsertOutcome::SkippedEmpty
+        );
+        let oversized = "x".repeat(MAX_ENTRY_BYTES + 1);
+        assert_eq!(
+            store
+                .insert_entry(&oversized, 100, EntryOrigin::Local)
+                .unwrap(),
+            InsertOutcome::SkippedTooLarge
+        );
+        let exact = "y".repeat(MAX_ENTRY_BYTES);
+        assert_eq!(
+            store.insert_entry(&exact, 100, EntryOrigin::Local).unwrap(),
+            InsertOutcome::Inserted
+        );
+        assert_eq!(store.count().unwrap(), 1);
+    }
+}

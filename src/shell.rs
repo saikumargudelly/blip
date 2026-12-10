@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::hotkey::{UiCommandSink, VisibilityState};
 use crate::platform::PlatformWindow;
+use crate::watcher::WatcherGuard;
 
 pub const PANEL_WIDTH: f32 = 480.0;
 pub const PANEL_HEIGHT: f32 = 360.0;
@@ -52,6 +53,7 @@ pub struct BlipApp {
     visibility: Arc<VisibilityState>,
     sink: Arc<dyn UiCommandSink>,
     platform: Arc<dyn PlatformWindow>,
+    _watcher: Option<WatcherGuard>,
     query: String,
     first_frame_settled: bool,
     was_visible: bool,
@@ -64,11 +66,13 @@ impl BlipApp {
         visibility: Arc<VisibilityState>,
         sink: Arc<dyn UiCommandSink>,
         platform: Arc<dyn PlatformWindow>,
+        watcher: Option<WatcherGuard>,
     ) -> Self {
         Self {
             visibility,
             sink,
             platform,
+            _watcher: watcher,
             query: String::new(),
             first_frame_settled: false,
             was_visible: false,
@@ -250,7 +254,12 @@ mod tests {
         let visibility = Arc::new(VisibilityState::new());
         let sink = Arc::new(RecordingSink::default());
         let platform = Arc::new(RecordingPlatformWindow::default());
-        let mut app = BlipApp::new(Arc::clone(&visibility), sink.clone(), platform.clone());
+        let mut app = BlipApp::new(
+            Arc::clone(&visibility),
+            sink.clone(),
+            platform.clone(),
+            None,
+        );
         let ctx = egui::Context::default();
 
         let _ = run_pass(&mut app, &ctx, egui::RawInput::default());
@@ -264,7 +273,7 @@ mod tests {
         let visibility = Arc::new(VisibilityState::new());
         let sink = Arc::new(RecordingSink::default());
         let platform = Arc::new(RecordingPlatformWindow::default());
-        let mut app = BlipApp::new(Arc::clone(&visibility), sink, platform.clone());
+        let mut app = BlipApp::new(Arc::clone(&visibility), sink, platform.clone(), None);
         let ctx = egui::Context::default();
 
         let _ = run_pass(&mut app, &ctx, egui::RawInput::default());
@@ -283,7 +292,12 @@ mod tests {
         let visibility = Arc::new(VisibilityState::new());
         let sink = Arc::new(RecordingSink::default());
         let platform = Arc::new(RecordingPlatformWindow::default());
-        let mut app = BlipApp::new(Arc::clone(&visibility), sink.clone(), platform.clone());
+        let mut app = BlipApp::new(
+            Arc::clone(&visibility),
+            sink.clone(),
+            platform.clone(),
+            None,
+        );
         let ctx = egui::Context::default();
 
         let _ = run_pass(&mut app, &ctx, egui::RawInput::default());

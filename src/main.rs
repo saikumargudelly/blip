@@ -3,14 +3,21 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use blip::db::{default_db_path, ClipboardStore};
 use blip::hotkey::{
     default_hotkey, spawn_hotkey_thread, EguiWakeSink, UiCommandSink, VisibilityState,
 };
 use blip::platform::PlatformWindow;
 use blip::shell::{build_native_options, BlipApp};
+use blip::watcher::{SuppressionRegistry, WatcherGuard};
 use global_hotkey::GlobalHotKeyManager;
 
 fn run() -> Result<(), String> {
+    // Initialize SQLite schema upfront before launching background watchers.
+    let db_path = default_db_path()?;
+    let _initial_store = ClipboardStore::open(&db_path)?;
+    let suppression = Arc::new(SuppressionRegistry::new());
+
     // Must be initialized and kept alive on the main thread (macOS & Win32 message-loop requirement).
     let hotkey_manager = GlobalHotKeyManager::new()
         .map_err(|err| format!("failed to initialize GlobalHotKeyManager: {err}"))?;
@@ -30,6 +37,14 @@ fn run() -> Result<(), String> {
         "Blip",
         native_options,
         Box::new(move |cc| {
+            let ctx_for_watcher = cc.egui_ctx.clone();
+            let watcher_guard = WatcherGuard::start(
+                db_path,
+                Arc::clone(&suppression),
+                Some(Arc::new(move || ctx_for_watcher.request_repaint())),
+            )
+            .map_err(std::io::Error::other)?;
+
             #[cfg(target_os = "macos")]
             let (platform, sink): (Arc<dyn PlatformWindow>, Arc<dyn UiCommandSink>) = {
                 let mac_panel = Arc::new(
@@ -65,7 +80,12 @@ fn run() -> Result<(), String> {
                 Arc::clone(&visibility_for_app),
                 Arc::clone(&sink),
             )?;
-            Ok(Box::new(BlipApp::new(visibility_for_app, sink, platform)))
+            Ok(Box::new(BlipApp::new(
+                visibility_for_app,
+                sink,
+                platform,
+                Some(watcher_guard),
+            )))
         }),
     )
     .map_err(|err| format!("eframe runtime error: {err}"));
