@@ -1,9 +1,15 @@
 pub mod classify;
 pub mod db;
 pub mod hotkey;
+#[cfg(target_os = "macos")]
+pub mod macos_settings;
+#[cfg(target_os = "macos")]
+pub mod macos_ui;
 pub mod paste;
 pub mod picker;
 pub mod platform;
+#[cfg(target_os = "windows")]
 pub mod shell;
 pub mod sync;
+pub mod ui_metrics;
 pub mod watcher;

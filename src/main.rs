@@ -7,16 +7,20 @@ use std::sync::{atomic::AtomicU32, Arc};
 use auto_launch::AutoLaunchBuilder;
 
 use blip::db::{default_db_path, ClipboardStore};
+#[cfg(target_os = "windows")]
+use blip::hotkey::EguiWakeSink;
 use blip::hotkey::{
-    default_hotkey, parse_hotkey, spawn_hotkey_thread, EguiWakeSink, LiveHotkeyRebinder,
-    UiCommandSink, VisibilityState, CONFIG_KEY_GLOBAL_HOTKEY,
+    default_hotkey, parse_hotkey, spawn_hotkey_thread, LiveHotkeyRebinder, UiCommandSink,
+    VisibilityState, CONFIG_KEY_GLOBAL_HOTKEY,
 };
 use blip::platform::PlatformWindow;
+#[cfg(target_os = "windows")]
 use blip::shell::{build_native_options, BlipApp};
 use blip::sync::SyncGuard;
 use blip::watcher::{SuppressionRegistry, WatcherGuard};
 use global_hotkey::GlobalHotKeyManager;
 
+#[cfg(target_os = "windows")]
 fn run() -> Result<(), String> {
     // Initialize SQLite schema upfront before launching background watchers.
     let db_path = default_db_path()?;
@@ -128,6 +132,103 @@ fn run() -> Result<(), String> {
         }),
     )
     .map_err(|err| format!("eframe runtime error: {err}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run() -> Result<(), String> {
+    let db_path = default_db_path()?;
+    let ui_store = ClipboardStore::open(&db_path)?;
+    let initial_config = ui_store.load_app_config();
+    let _ = set_auto_launch_enabled(initial_config.launch_at_login);
+    let suppression = Arc::new(SuppressionRegistry::new());
+
+    let hotkey_manager = GlobalHotKeyManager::new()
+        .map_err(|err| format!("failed to initialize GlobalHotKeyManager: {err}"))?;
+    let hotkey = ui_store
+        .get_config(CONFIG_KEY_GLOBAL_HOTKEY)
+        .ok()
+        .flatten()
+        .and_then(|spec| parse_hotkey(&spec).ok())
+        .unwrap_or_else(default_hotkey);
+    hotkey_manager.register(hotkey).map_err(|err| {
+        format!(
+            "failed to register global shortcut ({hotkey}): {err} (is another Blip instance running?)"
+        )
+    })?;
+
+    let active_hotkey_id = Arc::new(AtomicU32::new(hotkey.id()));
+    let hotkey_rebinder =
+        LiveHotkeyRebinder::new(hotkey_manager, hotkey, Arc::clone(&active_hotkey_id));
+    let visibility = Arc::new(VisibilityState::new());
+
+    #[cfg(target_os = "macos")]
+    {
+        use blip::macos_ui::{build_native_appkit_ui, MacOsWakeHub, MacOsWakeSink, NativeUiParams};
+        use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+        use objc2_foundation::MainThreadMarker;
+
+        let wake_hub = MacOsWakeHub::new();
+        let sink: Arc<dyn UiCommandSink> = Arc::new(MacOsWakeSink::new(Arc::clone(&wake_hub)));
+
+        let wake_for_sync = Arc::clone(&wake_hub);
+        let sync_guard = SyncGuard::start(
+            db_path.clone(),
+            Some(Arc::new(move || wake_for_sync.wake_reload())),
+        )?;
+        let sync_handle = sync_guard.handle();
+
+        let wake_for_watcher = Arc::clone(&wake_hub);
+        let sync_for_watcher = sync_handle.clone();
+        let _watcher_guard = WatcherGuard::start(
+            db_path,
+            Arc::clone(&suppression),
+            Some(Arc::new(move |text| {
+                sync_for_watcher.notify_local_copy(text.to_owned());
+                wake_for_watcher.wake_reload();
+            })),
+        )?;
+        let _hotkey_thread = spawn_hotkey_thread(
+            Arc::clone(&active_hotkey_id),
+            Arc::clone(&visibility),
+            Arc::clone(&sink),
+        )
+        .map_err(|e| format!("failed to spawn hotkey thread: {e}"))?;
+
+        let mtm = MainThreadMarker::new()
+            .ok_or_else(|| "macOS run loop must start on main thread".to_owned())?;
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let mac_panel = Arc::new(blip::platform::macos::MacOsPlatformWindow::new_native(
+            Arc::clone(&visibility),
+            Arc::clone(&sink),
+        )?);
+        mac_panel.set_status_item_visible(initial_config.show_menu_bar_icon);
+
+        let _controller = build_native_appkit_ui(
+            mtm,
+            NativeUiParams {
+                store: ui_store,
+                suppression,
+                visibility,
+                platform: mac_panel,
+                wake_hub: &wake_hub,
+                sync_handle: Some(sync_handle),
+                auto_launch_setter: Some(Box::new(set_auto_launch_enabled)),
+                hotkey_rebinder: Some(Box::new(hotkey_rebinder)),
+            },
+        )?;
+
+        unsafe {
+            app.run();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ui_store, suppression, visibility, hotkey_rebinder);
+    }
+
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

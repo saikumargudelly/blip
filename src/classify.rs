@@ -1,7 +1,11 @@
+/// Pure Rust RGBA color representation (decoupled from UI frameworks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
+
 /// Visual content classification for clipboard entries (zero external dependencies).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentBadge {
-    Color(egui::Color32),
+    Color(Rgba),
     Url,
     Json,
     Multiline(usize),
@@ -21,7 +25,7 @@ impl ContentBadge {
 }
 
 /// Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` hex color literals.
-pub fn parse_hex_color(text: &str) -> Option<egui::Color32> {
+pub fn parse_hex_color(text: &str) -> Option<Rgba> {
     let hex = text.trim().strip_prefix('#')?;
     if !hex.is_ascii() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -57,7 +61,7 @@ pub fn parse_hex_color(text: &str) -> Option<egui::Color32> {
         _ => return None,
     };
 
-    Some(egui::Color32::from_rgba_unmultiplied(r, g, b, a))
+    Some(Rgba(r, g, b, a))
 }
 
 /// Fast zero-dependency structural check for JSON objects (`{...}`) and arrays (`[...]`).
@@ -136,25 +140,15 @@ mod tests {
 
     #[test]
     fn parse_hex_color_supports_short_and_full_formats_and_rejects_invalid() {
-        assert_eq!(
-            parse_hex_color(" #3B8 "),
-            Some(egui::Color32::from_rgba_unmultiplied(0x33, 0xBB, 0x88, 255))
-        );
-        assert_eq!(
-            parse_hex_color("#3B8A"),
-            Some(egui::Color32::from_rgba_unmultiplied(
-                0x33, 0xBB, 0x88, 0xAA
-            ))
-        );
+        assert_eq!(parse_hex_color(" #3B8 "), Some(Rgba(0x33, 0xBB, 0x88, 255)));
+        assert_eq!(parse_hex_color("#3B8A"), Some(Rgba(0x33, 0xBB, 0x88, 0xAA)));
         assert_eq!(
             parse_hex_color("#1a2b3c"),
-            Some(egui::Color32::from_rgba_unmultiplied(0x1A, 0x2B, 0x3C, 255))
+            Some(Rgba(0x1A, 0x2B, 0x3C, 255))
         );
         assert_eq!(
             parse_hex_color("#FF00807F"),
-            Some(egui::Color32::from_rgba_unmultiplied(
-                0xFF, 0x00, 0x80, 0x7F
-            ))
+            Some(Rgba(0xFF, 0x00, 0x80, 0x7F))
         );
 
         assert_eq!(parse_hex_color("3B8"), None);
