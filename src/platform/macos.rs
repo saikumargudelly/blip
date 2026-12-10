@@ -14,7 +14,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::{clamp_origin_to_work_area, PlatformWindow, WorkArea};
 
-const KEY_RESIGN_TIMEOUT: Duration = Duration::from_millis(50);
+const KEY_RESIGN_TIMEOUT: Duration = Duration::from_millis(100);
 
 declare_class!(
     /// Non-activating `NSPanel` subclass injected over `winit`'s `WinitWindow` so Blip

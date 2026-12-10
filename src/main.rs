@@ -15,7 +15,7 @@ use global_hotkey::GlobalHotKeyManager;
 fn run() -> Result<(), String> {
     // Initialize SQLite schema upfront before launching background watchers.
     let db_path = default_db_path()?;
-    let _initial_store = ClipboardStore::open(&db_path)?;
+    let ui_store = ClipboardStore::open(&db_path)?;
     let suppression = Arc::new(SuppressionRegistry::new());
 
     // Must be initialized and kept alive on the main thread (macOS & Win32 message-loop requirement).
@@ -84,6 +84,8 @@ fn run() -> Result<(), String> {
                 visibility_for_app,
                 sink,
                 platform,
+                ui_store,
+                suppression,
                 Some(watcher_guard),
             )))
         }),

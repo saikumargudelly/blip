@@ -4,8 +4,8 @@
 
 **Blocked by:** 02: macOS Non-Activating `NSPanel` Injection and Windows Focus Record-and-Restore, 03: Bounded 200-Item SQLite History Store and Secure OS Clipboard Watchers
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Opening the **Panel** auto-focuses the search `TextEdit` (`request_focus`), fuzzy-ranks the 200 SQLite entries via `nucleo-matcher`, supports keyboard navigation and item deletion, and stays responsive under `< 40 MB` RSS.
-- [ ] Pressing `Enter` executes Stages 1 -> 2 -> 3 -> 4 -> 5 in exact order and aborts Stage 5 injection if Stage 2 focus restore fails or Stage 4 modifier drain (`Shift`, `Option/Alt`, `Win`) exceeds `200ms`.
-- [ ] Stage 5 inspects physical `Cmd`/`Ctrl` state and injects raw keycode `Key::Other(9)` (macOS) / `Key::Other(0x56)` (Windows), wrapping in `Key::Meta` / `Key::Control` press-release only when `Cmd`/`Ctrl` is not already physically held.
+- [x] Opening the **Panel** auto-focuses the search `TextEdit` (`request_focus`), fuzzy-ranks the 200 SQLite entries via `nucleo-matcher`, supports keyboard navigation and item deletion, and stays responsive under `< 40 MB` RSS.
+- [x] Pressing `Enter` executes Stages 1 -> 2 -> 3 -> 4 -> 5 in exact order and aborts Stage 5 injection if Stage 2 focus restore fails or Stage 4 modifier drain (`Shift`, `Option/Alt`, `Win`) exceeds `200ms`.
+- [x] Stage 5 inspects physical `Cmd`/`Ctrl` state and injects raw keycode `Key::Other(9)` (macOS) / `Key::Other(0x56)` (Windows), wrapping in `Key::Meta` / `Key::Control` press-release only when `Cmd`/`Ctrl` is not already physically held.
