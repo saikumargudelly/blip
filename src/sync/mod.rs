@@ -967,6 +967,19 @@ async fn run_sync_actor(
         }
     }
 
+    let tcp_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let local_peer_id = peer_id_from_pubkey(&cfg.identity.verifying_key().to_bytes());
+    spawn_udp_beacon_task(
+        local_peer_id,
+        cfg.local_name.clone(),
+        tcp_port,
+        Arc::clone(&cfg.discovered),
+        cfg.db_path.clone(),
+        cfg.identity.clone(),
+        Arc::clone(&cfg.pending_status),
+        cfg.on_ui_wake.clone(),
+    );
+
     loop {
         tokio::select! {
             accept_res = listener.accept() => {
@@ -1025,16 +1038,20 @@ async fn run_sync_actor(
                         let wake_c = cfg.on_ui_wake.clone();
                         tokio::spawn(async move {
                             let msg = match resolved_addr {
-                                Some(addr) => match ClipboardStore::open(&db_p) {
-                                    Ok(store) => {
-                                        let store_arc = Arc::new(Mutex::new(store));
-                                        match pair_with_peer_addr(addr, &pin, &id_c, &name_c, &store_arc).await {
-                                            Ok(peer_name) => format!("Paired with '{peer_name}'"),
-                                            Err(err) => format!("Pairing failed: {err}"),
+                                Some(addr) => {
+                                    #[cfg(target_os = "macos")]
+                                    send_udp_connect_request(addr.ip(), tcp_port, &pin).await;
+                                    match ClipboardStore::open(&db_p) {
+                                        Ok(store) => {
+                                            let store_arc = Arc::new(Mutex::new(store));
+                                            match pair_with_peer_addr(addr, &pin, &id_c, &name_c, &store_arc).await {
+                                                Ok(peer_name) => format!("Paired with '{peer_name}'"),
+                                                Err(err) => format!("Pairing failed: {err}"),
+                                            }
                                         }
+                                        Err(e) => format!("Pairing failed: {e}"),
                                     }
-                                    Err(e) => format!("Pairing failed: {e}"),
-                                },
+                                }
                                 None => format!("Peer '{target}' not found on LAN (use ip:port or discovered name)"),
                             };
                             *status_c.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
@@ -1070,6 +1087,114 @@ fn resolve_pair_target(
                 || p.addr.ip().to_string() == target
         })
         .map(|p| p.addr)
+}
+
+const UDP_BEACON_PORT: u16 = 4243;
+
+#[cfg(target_os = "macos")]
+async fn send_udp_connect_request(peer_ip: std::net::IpAddr, local_tcp_port: u16, pin: &str) {
+    if let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+        let payload = format!("CONNECT_REQ|{local_tcp_port}|{}", pin.replace('|', ""));
+        let _ = sock
+            .send_to(
+                payload.as_bytes(),
+                SocketAddr::new(peer_ip, UDP_BEACON_PORT),
+            )
+            .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_udp_beacon_task(
+    local_id: String,
+    local_name: String,
+    tcp_port: u16,
+    discovered: Arc<Mutex<HashMap<String, DiscoveredPeer>>>,
+    db_path: PathBuf,
+    identity: SigningKey,
+    pending_status: Arc<Mutex<Option<String>>>,
+    on_ui_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    tokio::spawn(async move {
+        let Ok(std_sock) = std::net::UdpSocket::bind(("0.0.0.0", UDP_BEACON_PORT)) else {
+            return;
+        };
+        let _ = std_sock.set_broadcast(true);
+        let _ = std_sock.set_nonblocking(true);
+        let Ok(sock) = tokio::net::UdpSocket::from_std(std_sock) else {
+            return;
+        };
+
+        let beacon = format!(
+            "BEACON|{}|{}|{tcp_port}",
+            local_id,
+            local_name.replace('|', "")
+        );
+        let mut buf = [0u8; 512];
+        let mut tick = tokio::time::interval(Duration::from_millis(1500));
+
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let _ = sock.send_to(beacon.as_bytes(), ("255.255.255.255", UDP_BEACON_PORT)).await;
+                }
+                recv_res = sock.recv_from(&mut buf) => {
+                    let Ok((n, src)) = recv_res else { continue; };
+                    let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue; };
+                    let parts: Vec<&str> = text.split('|').collect();
+                    if parts.first() == Some(&"BEACON") && parts.len() >= 4 {
+                        let pid = parts[1];
+                        if pid.is_empty() || pid == local_id {
+                            continue;
+                        }
+                        let name = parts[2];
+                        let Ok(port) = parts[3].trim().parse::<u16>() else { continue; };
+                        if port == 0 {
+                            continue;
+                        }
+                        {
+                            let mut guard = discovered.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.insert(pid.to_owned(), DiscoveredPeer {
+                                peer_id: pid.to_owned(),
+                                display_name: name.to_owned(),
+                                addr: SocketAddr::new(src.ip(), port),
+                            });
+                        }
+                        // Stateful firewall pinhole reply back to sender's exact SocketAddr.
+                        let _ = sock.send_to(beacon.as_bytes(), src).await;
+                        if let Some(ref wake) = on_ui_wake {
+                            wake();
+                        }
+                    } else if parts.first() == Some(&"CONNECT_REQ") && parts.len() >= 3 {
+                        let Ok(port) = parts[1].trim().parse::<u16>() else { continue; };
+                        let pin = parts[2].trim().to_owned();
+                        if port == 0 {
+                            continue;
+                        }
+                        let target_addr = SocketAddr::new(src.ip(), port);
+                        let db_p = db_path.clone();
+                        let id_c = identity.clone();
+                        let name_c = local_name.clone();
+                        let status_c = Arc::clone(&pending_status);
+                        let wake_c = on_ui_wake.clone();
+                        tokio::spawn(async move {
+                            if let Ok(store) = ClipboardStore::open(&db_p) {
+                                let store_arc = Arc::new(Mutex::new(store));
+                                let msg = match pair_with_peer_addr(target_addr, &pin, &id_c, &name_c, &store_arc).await {
+                                    Ok(peer_name) => format!("Paired with '{peer_name}'"),
+                                    Err(err) => format!("Pairing failed: {err}"),
+                                };
+                                *status_c.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                                if let Some(ref wake) = wake_c {
+                                    wake();
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
