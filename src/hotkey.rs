@@ -1,3 +1,4 @@
+#[cfg(target_os = "windows")]
 use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -132,10 +133,8 @@ pub trait UiCommandSink: Send + Sync {
     fn set_panel_visible(&self, visible: bool);
 }
 
-/// Production `UiCommandSink` backed by a cloned `egui::Context`.
-/// On macOS, native `NSPanel` visibility & positioning are driven on the main thread
-/// by `MacOsPlatformWindow` inside `BlipApp::step_ui` (never via `ViewportCommand::Focus`
-/// or `OuterPosition`, which would steal focus or overwrite `setFrameOrigin`).
+/// Production `UiCommandSink` backed by a cloned `egui::Context` (Windows).
+#[cfg(target_os = "windows")]
 pub struct EguiWakeSink {
     ctx: egui::Context,
     #[cfg(target_os = "windows")]
@@ -144,6 +143,7 @@ pub struct EguiWakeSink {
     win32_platform: Option<Arc<WindowsPlatformWindow>>,
 }
 
+#[cfg(target_os = "windows")]
 impl EguiWakeSink {
     pub fn from_creation_context(
         cc: &eframe::CreationContext<'_>,
@@ -172,6 +172,7 @@ pub(crate) fn release_idle_allocator_pages() {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl UiCommandSink for EguiWakeSink {
     fn set_panel_visible(&self, visible: bool) {
         #[cfg(target_os = "windows")]
@@ -293,7 +294,66 @@ pub fn format_hotkey_display(hotkey: HotKey) -> String {
     parts.join("+")
 }
 
+/// Maps a macOS virtual key code (`NSEvent.keyCode`) to a global-shortcut `Code`.
+///
+/// Supports letters, digits, `F1`-`F12` and `Space`; other keys return `None`.
+pub fn mac_keycode_to_code(key_code: u16) -> Option<Code> {
+    Some(match key_code {
+        0 => Code::KeyA,
+        1 => Code::KeyS,
+        2 => Code::KeyD,
+        3 => Code::KeyF,
+        4 => Code::KeyH,
+        5 => Code::KeyG,
+        6 => Code::KeyZ,
+        7 => Code::KeyX,
+        8 => Code::KeyC,
+        9 => Code::KeyV,
+        11 => Code::KeyB,
+        12 => Code::KeyQ,
+        13 => Code::KeyW,
+        14 => Code::KeyE,
+        15 => Code::KeyR,
+        16 => Code::KeyY,
+        17 => Code::KeyT,
+        18 => Code::Digit1,
+        19 => Code::Digit2,
+        20 => Code::Digit3,
+        21 => Code::Digit4,
+        22 => Code::Digit6,
+        23 => Code::Digit5,
+        25 => Code::Digit9,
+        26 => Code::Digit7,
+        28 => Code::Digit8,
+        29 => Code::Digit0,
+        31 => Code::KeyO,
+        32 => Code::KeyU,
+        34 => Code::KeyI,
+        35 => Code::KeyP,
+        37 => Code::KeyL,
+        38 => Code::KeyJ,
+        40 => Code::KeyK,
+        45 => Code::KeyN,
+        46 => Code::KeyM,
+        49 => Code::Space,
+        96 => Code::F5,
+        97 => Code::F6,
+        98 => Code::F7,
+        99 => Code::F3,
+        100 => Code::F8,
+        101 => Code::F9,
+        103 => Code::F11,
+        109 => Code::F10,
+        111 => Code::F12,
+        118 => Code::F4,
+        120 => Code::F2,
+        122 => Code::F1,
+        _ => return None,
+    })
+}
+
 /// Maps an `egui::Key` to a `global_hotkey::hotkey::Code` when supported for global shortcuts.
+#[cfg(target_os = "windows")]
 pub fn egui_key_to_code(key: egui::Key) -> Option<Code> {
     use egui::Key;
     match key {
@@ -362,6 +422,7 @@ pub fn egui_key_to_code(key: egui::Key) -> Option<Code> {
 }
 
 /// Converts held `egui` modifiers and key presses into a `HotKey` requiring at least one modifier.
+#[cfg(target_os = "windows")]
 pub fn hotkey_from_egui_chord(
     modifiers: egui::Modifiers,
     keys_down: &HashSet<egui::Key>,
@@ -468,6 +529,20 @@ pub fn spawn_hotkey_thread(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn mac_keycode_maps_letters_digits_and_rejects_modifiers() {
+        assert_eq!(mac_keycode_to_code(9), Some(Code::KeyV));
+        assert_eq!(mac_keycode_to_code(29), Some(Code::Digit0));
+        assert_eq!(mac_keycode_to_code(122), Some(Code::F1));
+        assert_eq!(mac_keycode_to_code(55), None);
+    }
+
+    #[test]
+    fn custom_hotkey_round_trips_through_config_string() {
+        let hk = HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::KeyK);
+        assert_eq!(parse_hotkey(&serialize_hotkey(hk)).unwrap(), hk);
+    }
     use std::sync::{mpsc, Condvar};
     use std::time::Duration;
 
@@ -581,6 +656,16 @@ pub(crate) mod tests {
         assert!(!visibility.is_visible());
     }
 
+    #[test]
+    fn hotkey_serialize_parse_roundtrip() {
+        let hk = default_hotkey();
+        let encoded = serialize_hotkey(hk);
+        let decoded = parse_hotkey(&encoded).expect("serialized hotkey must parse");
+        assert_eq!(decoded, hk);
+        assert!(format_hotkey_display(hk).ends_with("+V"));
+    }
+
+    #[cfg(target_os = "windows")]
     #[test]
     fn hotkey_serialize_parse_roundtrip_and_egui_chord_capture() {
         let hk = default_hotkey();

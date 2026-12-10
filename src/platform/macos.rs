@@ -2,24 +2,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use objc2::ffi::object_setClass;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
+use objc2::runtime::{AnyObject, Bool};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSColor, NSEvent, NSImage, NSPanel, NSScreen, NSStatusBar,
-    NSStatusItem, NSStatusWindowLevel, NSVariableStatusItemLength, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSAutoresizingMaskOptions, NSBackingStoreType,
+    NSColor, NSEvent, NSImage, NSPanel, NSScreen, NSStatusBar, NSStatusItem, NSStatusWindowLevel,
+    NSVariableStatusItemLength, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSObject, NSPoint, NSRect, NSSize};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::hotkey::{UiCommandSink, VisibilityState};
 
 use super::{clamp_origin_to_work_area, PlatformWindow, WorkArea};
 
 const KEY_RESIGN_TIMEOUT: Duration = Duration::from_millis(100);
+const GLASS_CORNER_RADIUS: f64 = 12.0;
 
 declare_class!(
     /// Non-activating `NSPanel` subclass injected over `winit`'s `WinitWindow` so Blip
@@ -44,6 +43,23 @@ declare_class!(
         #[method(canBecomeMainWindow)]
         fn can_become_main_window(&self) -> bool {
             false
+        }
+
+        #[method(performKeyEquivalent:)]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> Bool {
+            let delegate: Option<Retained<AnyObject>> = unsafe { msg_send_id![self, delegate] };
+            if let Some(del) = delegate {
+                let responds: Bool =
+                    unsafe { msg_send![&del, respondsToSelector: sel!(blipHandleKeyEquivalent:)] };
+                if responds.as_bool() {
+                    let handled: Bool =
+                        unsafe { msg_send![&del, blipHandleKeyEquivalent: event] };
+                    if handled.as_bool() {
+                        return Bool::YES;
+                    }
+                }
+            }
+            unsafe { msg_send![super(self), performKeyEquivalent: event] }
         }
     }
 );
@@ -118,11 +134,9 @@ impl Drop for MacOsPlatformWindow {
 }
 
 impl MacOsPlatformWindow {
-    /// Extracts the underlying `NSWindow` from `cc.window_handle()`, mutates its Objective-C
-    /// class to `BlipPanel`, configures non-activating floating Liquid Glass attributes,
-    /// and installs the macOS menu bar `NSStatusItem`.
-    pub fn install_from_creation_context(
-        cc: &eframe::CreationContext<'_>,
+    /// Allocates a native non-activating `BlipPanel` (`NSPanel`) with `NSVisualEffectView`
+    /// Liquid Glass backing and installs the macOS menu bar `NSStatusItem`.
+    pub fn new_native(
         visibility: Arc<VisibilityState>,
         sink: Arc<dyn UiCommandSink>,
     ) -> Result<Self, String> {
@@ -130,56 +144,29 @@ impl MacOsPlatformWindow {
             "MacOsPlatformWindow must be initialized on the main thread".to_owned()
         })?;
 
-        let raw_handle = cc
-            .window_handle()
-            .map_err(|err| format!("failed to get raw window handle: {err}"))?
-            .as_raw();
-
-        let ns_view_ptr = match raw_handle {
-            RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr() as *const NSView,
-            other => return Err(format!("expected AppKit window handle, got {other:?}")),
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, 520.0));
+        let style = NSWindowStyleMask::Borderless
+            | NSWindowStyleMask::NonactivatingPanel
+            | NSWindowStyleMask::Resizable;
+        // SAFETY: `BlipPanel` is a `NSPanel` subclass initialized on the main thread.
+        let panel_retained: Retained<BlipPanel> = unsafe {
+            msg_send_id![
+                mtm.alloc::<BlipPanel>(),
+                initWithContentRect: frame,
+                styleMask: style,
+                backing: NSBackingStoreType::NSBackingStoreBuffered,
+                defer: false
+            ]
         };
+        let win_ptr = Retained::into_raw(panel_retained) as *mut NSPanel;
+        // SAFETY: `win_ptr` is a live `BlipPanel` (`NSPanel`) retained for app lifetime.
+        let panel: &NSPanel = unsafe { &*win_ptr };
 
-        // SAFETY: `ns_view_ptr` is a valid `NSView` pointer owned by `winit` on the main thread
-        // for the lifetime of the `eframe` event loop.
-        let ns_view: &NSView = unsafe { &*ns_view_ptr };
-        let ns_window: Retained<NSWindow> = ns_view
-            .window()
-            .ok_or_else(|| "NSView has no parent NSWindow".to_owned())?;
-
-        let win_ptr: *mut NSWindow = Retained::as_ptr(&ns_window) as *mut NSWindow;
-        let panel_cls: *const AnyClass = BlipPanel::class();
-
-        // SAFETY: Verify `WinitWindow` and `BlipPanel` share identical Objective-C ivar layout
-        // size (`NSWindow` and `NSPanel` are both 528 bytes on macOS) before mutating isa.
-        unsafe {
-            let current_cls =
-                objc2::ffi::object_getClass(win_ptr as *const objc2::ffi::objc_object);
-            let current_size = objc2::ffi::class_getInstanceSize(current_cls);
-            let target_size =
-                objc2::ffi::class_getInstanceSize(panel_cls as *const objc2::ffi::objc_class);
-            if current_size != target_size {
-                return Err(format!(
-                    "instance size mismatch for object_setClass: WinitWindow={current_size}, BlipPanel={target_size}"
-                ));
-            }
-            object_setClass(
-                win_ptr as *mut objc2::ffi::objc_object,
-                panel_cls as *const objc2::ffi::objc_class,
-            );
-        }
-
-        // SAFETY: `win_ptr` is now a `BlipPanel` (`NSPanel` subclass) on the main thread.
-        let panel: &NSPanel = unsafe { &*(win_ptr as *const NSPanel) };
-        let style = panel.styleMask() | NSWindowStyleMask::NonactivatingPanel;
-        panel.setStyleMask(style);
-        // SAFETY: Configure non-activating floating behavior, window transparency, and native
-        // `NSVisualEffectView` Popover blur strictly below `WinitView` so `winit`'s
-        // `WindowDelegate::view()` invariant (`contentView == WinitView`) remains intact.
         unsafe {
             panel.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
-                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::Transient,
             );
             panel.setLevel(NSStatusWindowLevel);
             panel.setHidesOnDeactivate(false);
@@ -189,12 +176,14 @@ impl MacOsPlatformWindow {
             let clear = NSColor::clearColor();
             panel.setBackgroundColor(Some(&clear));
             panel.setHasShadow(true);
+            panel.setMinSize(NSSize::new(300.0, 360.0));
+            panel.setMaxSize(NSSize::new(720.0, 900.0));
+            panel.setMovable(true);
+            panel.setMovableByWindowBackground(true);
 
-            let frame = ns_view
-                .superview()
-                .map_or_else(|| ns_view.bounds(), |_| ns_view.frame());
+            let content_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, 520.0));
             let effect_view =
-                NSVisualEffectView::initWithFrame(mtm.alloc::<NSVisualEffectView>(), frame);
+                NSVisualEffectView::initWithFrame(mtm.alloc::<NSVisualEffectView>(), content_rect);
             effect_view.setMaterial(NSVisualEffectMaterial::Popover);
             effect_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
             effect_view.setState(NSVisualEffectState::Active);
@@ -205,24 +194,11 @@ impl MacOsPlatformWindow {
             effect_view.setWantsLayer(true);
             let layer: Option<Retained<AnyObject>> = msg_send_id![&effect_view, layer];
             if let Some(ref layer) = layer {
-                let radius = f64::from(crate::shell::GLASS_CORNER_RADIUS);
-                let _: () = msg_send![layer, setCornerRadius: radius];
+                let _: () = msg_send![layer, setCornerRadius: GLASS_CORNER_RADIUS];
                 let _: () = msg_send![layer, setMasksToBounds: true];
             }
-            if let Some(superview) = ns_view.superview() {
-                superview.addSubview_positioned_relativeTo(
-                    &effect_view,
-                    NSWindowOrderingMode::NSWindowBelow,
-                    Some(ns_view),
-                );
-            } else {
-                ns_view.addSubview_positioned_relativeTo(
-                    &effect_view,
-                    NSWindowOrderingMode::NSWindowBelow,
-                    None,
-                );
-            }
-            let _ = panel.makeFirstResponder(Some(ns_view));
+            let effect_as_view: &NSView = &effect_view;
+            panel.setContentView(Some(effect_as_view));
         }
 
         // SAFETY: Create and retain `NSStatusItem` + action target on the main thread.
@@ -253,7 +229,7 @@ impl MacOsPlatformWindow {
         })
     }
 
-    fn panel(&self) -> Option<&NSPanel> {
+    pub(crate) fn panel(&self) -> Option<&NSPanel> {
         let _mtm = MainThreadMarker::new()?;
         if !self.mutated.load(Ordering::Acquire) || self.window_ptr == 0 {
             return None;
@@ -261,6 +237,44 @@ impl MacOsPlatformWindow {
         // SAFETY: `window_ptr` was validated as `BlipPanel` (`NSPanel` subclass) on the main
         // thread and remains live for the duration of `eframe::run_native`.
         Some(unsafe { &*(self.window_ptr as *const NSPanel) })
+    }
+
+    pub(crate) fn apply_glass_theme(&self, theme: &str) {
+        let Some(panel) = self.panel() else {
+            return;
+        };
+        unsafe {
+            match theme {
+                "dark_hud" => {
+                    let name = ns_string!("NSAppearanceNameVibrantDark");
+                    let app = NSAppearance::appearanceNamed(name);
+                    panel.setAppearance(app.as_deref());
+                    if let Some(cv) = panel.contentView() {
+                        let ev: &NSVisualEffectView =
+                            &*(Retained::as_ptr(&cv) as *const NSVisualEffectView);
+                        ev.setMaterial(NSVisualEffectMaterial::HUDWindow);
+                    }
+                }
+                "light_popover" => {
+                    let name = ns_string!("NSAppearanceNameVibrantLight");
+                    let app = NSAppearance::appearanceNamed(name);
+                    panel.setAppearance(app.as_deref());
+                    if let Some(cv) = panel.contentView() {
+                        let ev: &NSVisualEffectView =
+                            &*(Retained::as_ptr(&cv) as *const NSVisualEffectView);
+                        ev.setMaterial(NSVisualEffectMaterial::Popover);
+                    }
+                }
+                _ => {
+                    panel.setAppearance(None);
+                    if let Some(cv) = panel.contentView() {
+                        let ev: &NSVisualEffectView =
+                            &*(Retained::as_ptr(&cv) as *const NSVisualEffectView);
+                        ev.setMaterial(NSVisualEffectMaterial::Popover);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -391,6 +405,7 @@ impl PlatformWindow for MacOsPlatformWindow {
         while panel.isKeyWindow() && Instant::now() < deadline {
             std::thread::yield_now();
         }
+        crate::hotkey::release_idle_allocator_pages();
         !panel.isKeyWindow()
     }
 }

@@ -150,6 +150,9 @@ pub fn build_native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 0,
         dithering: false,
         persist_window: false,
         event_loop_builder,
@@ -815,8 +818,8 @@ impl BlipApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            let base_height: f32 = 28.0;
-                            let expanded_height: f32 = 156.0;
+                            let base_height = crate::ui_metrics::COMPACT_ROW_HEIGHT as f32;
+                            let expanded_height = crate::ui_metrics::EXPANDED_ROW_HEIGHT as f32;
 
                             for (row_idx, entry) in self.picker.filtered_entries() {
                                 let is_selected = row_idx == selected_idx;
@@ -831,8 +834,11 @@ impl BlipApp {
                                 let was_hovered = ui
                                     .ctx()
                                     .data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
-                                let linear_anim =
-                                    ui.ctx().animate_bool_with_time(row_id, was_hovered, 0.22);
+                                let linear_anim = ui.ctx().animate_bool_with_time(
+                                    row_id,
+                                    was_hovered,
+                                    crate::ui_metrics::ROW_EXPAND_SECS as f32,
+                                );
                                 if linear_anim > 0.0 && linear_anim < 1.0 {
                                     ui.ctx().request_repaint();
                                 }
@@ -942,7 +948,9 @@ impl BlipApp {
                                 }
 
                                 let mut left_x = rect.left() + 8.0;
-                                if let ContentBadge::Color(swatch_color) = badge {
+                                if let ContentBadge::Color(c) = badge {
+                                    let swatch_color =
+                                        egui::Color32::from_rgba_unmultiplied(c.0, c.1, c.2, c.3);
                                     let swatch_rect = egui::Rect::from_min_size(
                                         egui::pos2(left_x, rect.center().y - 5.0),
                                         egui::vec2(10.0, 10.0),
@@ -962,7 +970,7 @@ impl BlipApp {
 
                                 let max_text_width = (right_cursor_x - left_x).max(20.0);
                                 let mut job = egui::text::LayoutJob::single_section(
-                                    preview,
+                                    preview.into_owned(),
                                     egui::TextFormat {
                                         font_id: egui::FontId::proportional(14.0),
                                         color: palette.text_primary,
@@ -1183,6 +1191,7 @@ impl BlipApp {
             });
 
             if let ContentBadge::Color(c) = badge {
+                let c = egui::Color32::from_rgba_unmultiplied(c.0, c.1, c.2, c.3);
                 let (swatch_rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 20.0),
                     egui::Sense::hover(),
@@ -1942,7 +1951,10 @@ impl BlipApp {
     }
 }
 
-fn single_line_preview(text: &str, max_chars: usize) -> String {
+fn single_line_preview(text: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\n', '\r', '\t']) && text.chars().nth(max_chars).is_none() {
+        return std::borrow::Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(max_chars.min(text.len()));
     for (idx, ch) in text.chars().enumerate() {
         if idx >= max_chars {
@@ -1954,7 +1966,7 @@ fn single_line_preview(text: &str, max_chars: usize) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 impl eframe::App for BlipApp {
