@@ -17,7 +17,9 @@ use crate::db::{hash_bytes, MAX_ENTRY_BYTES, MAX_IMAGE_BYTES};
 
 use super::{is_concealed_macos_types, ClipboardIngestor, WatcherGuard};
 
-const MACOS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const MACOS_POLL_ACTIVE: Duration = Duration::from_millis(250);
+const MACOS_POLL_IDLE: Duration = Duration::from_millis(750);
+const MACOS_IDLE_THRESHOLD: u32 = 40;
 const MAX_RAW_TIFF_BYTES: usize = 25 * 1024 * 1024;
 const THUMB_MAX_PIXEL: i64 = 200;
 
@@ -86,46 +88,59 @@ fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool) 
         let pb = NSPasteboard::generalPasteboard();
         pb.changeCount()
     });
+    let mut unchanged_polls: u32 = 0;
 
     while !stop_flag.load(Ordering::Acquire) {
-        thread::sleep(MACOS_POLL_INTERVAL);
+        let sleep_dur = if unchanged_polls >= MACOS_IDLE_THRESHOLD {
+            MACOS_POLL_IDLE
+        } else {
+            MACOS_POLL_ACTIVE
+        };
+        thread::sleep(sleep_dur);
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
 
-        autoreleasepool(|_| unsafe {
+        let mutated = autoreleasepool(|_| unsafe {
             let pb = NSPasteboard::generalPasteboard();
             let current_count = pb.changeCount();
             if current_count == last_seen_change_count {
-                return;
+                return false;
             }
             if ingestor.is_change_count_suppressed(current_count) {
                 last_seen_change_count = current_count;
-                return;
+                return true;
             }
 
-            // Read types FIRST; if concealed/transient/1Password/file-url, advance changeCount and skip.
+            // Read types FIRST; skip concealed/transient/1Password and empty clearContents() states.
+            let Some(types) = pb.types() else {
+                last_seen_change_count = current_count;
+                return true;
+            };
+            if types.is_empty() {
+                last_seen_change_count = current_count;
+                return true;
+            }
+
             let mut has_png = false;
             let mut has_tiff = false;
             let mut has_file_url = false;
-            if let Some(types) = pb.types() {
-                let mut type_strs: Vec<String> = Vec::with_capacity(types.len());
-                for ty in types.iter() {
-                    let s = ty.to_string();
-                    if s == "public.png" {
-                        has_png = true;
-                    } else if s == "public.tiff" {
-                        has_tiff = true;
-                    } else if s == "public.file-url" {
-                        has_file_url = true;
-                    }
-                    type_strs.push(s);
+            let mut type_strs: Vec<String> = Vec::with_capacity(types.len());
+            for ty in types.iter() {
+                let s = ty.to_string();
+                if s == "public.png" {
+                    has_png = true;
+                } else if s == "public.tiff" {
+                    has_tiff = true;
+                } else if s == "public.file-url" {
+                    has_file_url = true;
                 }
-                let type_refs: Vec<&str> = type_strs.iter().map(String::as_str).collect();
-                if is_concealed_macos_types(&type_refs) {
-                    last_seen_change_count = current_count;
-                    return;
-                }
+                type_strs.push(s);
+            }
+            let type_refs: Vec<&str> = type_strs.iter().map(String::as_str).collect();
+            if is_concealed_macos_types(&type_refs) {
+                last_seen_change_count = current_count;
+                return true;
             }
 
             let maybe_ns_str = pb
@@ -134,7 +149,7 @@ fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool) 
                 .or_else(|| pb.stringForType(ns_string!("NSStringPboardType")));
             // TOCTOU guard: if pasteboard mutated mid-read, abort without persisting stale/mixed state.
             if pb.changeCount() != current_count {
-                return;
+                return true;
             }
             last_seen_change_count = current_count;
 
@@ -146,12 +161,12 @@ fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool) 
                         let text = ns_str.to_string();
                         let _ = ingestor.ingest_text(&text);
                     }
-                    return;
+                    return true;
                 }
             }
 
             if has_file_url || (!has_png && !has_tiff) {
-                return;
+                return true;
             }
 
             let (raw_data, is_tiff) = if has_png {
@@ -160,17 +175,17 @@ fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool) 
                 (pb.dataForType(ns_string!("public.tiff")), true)
             };
             let Some(raw_data) = raw_data else {
-                return;
+                return true;
             };
             let raw_bytes = raw_data.bytes();
             if raw_bytes.is_empty() || (is_tiff && raw_bytes.len() > MAX_RAW_TIFF_BYTES) {
-                return;
+                return true;
             }
 
             // Hash raw pasteboard bytes before conversion to skip duplicate conversions early.
             let raw_hash = hash_bytes(raw_bytes);
             if ingestor.is_hash_suppressed_or_known(&raw_hash) {
-                return;
+                return true;
             }
 
             let png_bytes: Vec<u8> = if is_tiff {
@@ -188,7 +203,7 @@ fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool) 
                     png_data.map(|d| d.bytes().to_vec())
                 });
                 let Some(v) = converted else {
-                    return;
+                    return true;
                 };
                 v
             } else {
@@ -196,18 +211,24 @@ fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool) 
             };
 
             if png_bytes.is_empty() || png_bytes.len() > MAX_IMAGE_BYTES {
-                return;
+                return true;
             }
             let final_hash = hash_bytes(&png_bytes);
             if ingestor.is_hash_suppressed_or_known(&final_hash) {
-                return;
+                return true;
             }
 
             let Some((thumb_bytes, width, height)) = make_png_thumbnail_and_dims(&png_bytes) else {
-                return;
+                return true;
             };
             let _ = ingestor.ingest_image(&final_hash, &png_bytes, &thumb_bytes, width, height);
+            true
         });
+        if mutated {
+            unchanged_polls = 0;
+        } else {
+            unchanged_polls = unchanged_polls.saturating_add(1);
+        }
     }
 }
 

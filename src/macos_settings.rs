@@ -57,6 +57,90 @@ pub struct SettingsRefs {
     pub shortcut_btn_ptr: usize,
 }
 
+impl SettingsRefs {
+    pub const fn empty() -> Self {
+        Self {
+            header_back_btn_ptr: 0,
+            prefs_title_ptr: 0,
+            tab_bar_ptr: 0,
+            tab_sep_ptr: 0,
+            tab_btn_ptrs: [0; 4],
+            prefs_scroll_ptr: 0,
+            tab_views: [0; 4],
+            launch_switch_ptr: 0,
+            paste_auto_switch_ptr: 0,
+            limit_popup_ptr: 0,
+            theme_popup_ptr: 0,
+            accordion_switch_ptr: 0,
+            lan_sync_switch_ptr: 0,
+            lan_status_pill_ptr: 0,
+            device_name_field_ptr: 0,
+            pair_code_lbl_ptr: 0,
+            join_code_field_ptr: 0,
+            peers_stack_ptr: 0,
+            storage_summary_lbl_ptr: 0,
+            access_status_lbl_ptr: 0,
+            access_open_btn_ptr: 0,
+            clear_all_btn_ptr: 0,
+            shortcut_btn_ptr: 0,
+        }
+    }
+
+    pub fn teardown(&mut self) {
+        for ptr in [
+            self.header_back_btn_ptr,
+            self.prefs_title_ptr,
+            self.tab_bar_ptr,
+            self.tab_sep_ptr,
+            self.prefs_scroll_ptr,
+        ] {
+            if ptr != 0 {
+                unsafe {
+                    let v = &*(ptr as *const NSView);
+                    v.removeFromSuperview();
+                }
+            }
+        }
+        let all_ptrs = [
+            self.header_back_btn_ptr,
+            self.prefs_title_ptr,
+            self.tab_bar_ptr,
+            self.tab_sep_ptr,
+            self.tab_btn_ptrs[0],
+            self.tab_btn_ptrs[1],
+            self.tab_btn_ptrs[2],
+            self.tab_btn_ptrs[3],
+            self.prefs_scroll_ptr,
+            self.tab_views[0],
+            self.tab_views[1],
+            self.tab_views[2],
+            self.tab_views[3],
+            self.launch_switch_ptr,
+            self.paste_auto_switch_ptr,
+            self.limit_popup_ptr,
+            self.theme_popup_ptr,
+            self.accordion_switch_ptr,
+            self.lan_sync_switch_ptr,
+            self.lan_status_pill_ptr,
+            self.device_name_field_ptr,
+            self.pair_code_lbl_ptr,
+            self.join_code_field_ptr,
+            self.peers_stack_ptr,
+            self.storage_summary_lbl_ptr,
+            self.access_status_lbl_ptr,
+            self.access_open_btn_ptr,
+            self.clear_all_btn_ptr,
+            self.shortcut_btn_ptr,
+        ];
+        for ptr in all_ptrs {
+            if ptr != 0 {
+                let _ = unsafe { Retained::from_raw(ptr as *mut AnyObject) };
+            }
+        }
+        *self = Self::empty();
+    }
+}
+
 pub fn build_settings_ui(
     mtm: MainThreadMarker,
     content_view: &NSView,
@@ -216,7 +300,12 @@ pub fn build_settings_ui(
         tab_btn_ptrs[idx] = Retained::into_raw(btn) as usize;
     }
 
-    let tab_sep = unsafe { NSBox::initWithFrame(mtm.alloc::<NSBox>(), NSRect::ZERO) };
+    let tab_sep = unsafe {
+        NSBox::initWithFrame(
+            mtm.alloc::<NSBox>(),
+            NSRect::new(NSPoint::ZERO, NSSize::new(200.0, 1.0)),
+        )
+    };
     unsafe {
         tab_sep.setBoxType(NSBoxType::NSBoxSeparator);
         tab_sep.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -233,8 +322,9 @@ pub fn build_settings_ui(
         let c_trail = ts_v
             .trailingAnchor()
             .constraintEqualToAnchor(&content_view.trailingAnchor());
+        let c_h = ts_v.heightAnchor().constraintEqualToConstant(1.0);
         NSLayoutConstraint::activateConstraints(&NSArray::from_slice(&[
-            &*c_top, &*c_lead, &*c_trail,
+            &*c_top, &*c_lead, &*c_trail, &*c_h,
         ]));
     }
 

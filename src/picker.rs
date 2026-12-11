@@ -200,6 +200,31 @@ fn image_matches_query(entry: &ClipboardEntry, needle_lower: &str) -> bool {
         || unicode_dims.contains(needle_lower)
 }
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize) -> usize;
+}
+
+/// Releases freed heap pages / working set back to the OS after UI teardown drains.
+pub fn reclaim_idle_memory() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let _ = malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        // SAFETY: Standard Win32 heap compaction and working-set trim (`usize::MAX` = empty working set without capping future growth).
+        unsafe {
+            if let Ok(heap) = GetProcessHeap() {
+                let _ = HeapCompact(heap, HEAP_FLAGS(0));
+            }
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,7 +12,7 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 nucleo-matcher = "0.3"
 blake2 = "0.10"
 mdns-sd = "0.22"
-tokio = { version = "1.37", features = ["full"] }
+tokio = { version = "1.37", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 spake2 = "0.4"
 snow = "0.9"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
@@ -23,6 +23,7 @@ auto-launch = "0.5"
 objc2 = "0.5"
 objc2-foundation = { version = "0.2", features = [
     "NSArray",
+    "NSDate",
     "NSGeometry",
     "NSIndexSet",
     "NSNotification",
@@ -30,6 +31,7 @@ objc2-foundation = { version = "0.2", features = [
     "NSRange",
     "NSString",
     "NSThread",
+    "NSTimer",
 ] }
 objc2-app-kit = { version = "0.2", features = [
     "NSAnimationContext",
@@ -101,4 +103,10 @@ short_description = "Ultra-lightweight keyboard-driven clipboard manager and LAN
 [package.metadata.bundle.macos]
 minimum_system_version = "13.0"
 info_plist_exts = ["packaging/macos/Info.plist.inc"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
 

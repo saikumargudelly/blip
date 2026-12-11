@@ -76,11 +76,12 @@ pub fn is_valid_json_structure(trimmed: &str) -> bool {
         return false;
     }
 
-    let mut stack: Vec<u8> = Vec::with_capacity(16);
+    let mut stack = [0u8; 64];
+    let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
 
-    for &b in bytes {
+    for (idx, &b) in bytes.iter().enumerate() {
         if in_string {
             if escaped {
                 escaped = false;
@@ -94,18 +95,34 @@ pub fn is_valid_json_structure(trimmed: &str) -> bool {
 
         match b {
             b'"' => in_string = true,
-            b'{' | b'[' => stack.push(b),
-            b'}' if stack.pop() != Some(b'{') => return false,
-            b']' if stack.pop() != Some(b'[') => return false,
+            b'{' | b'[' => {
+                if depth >= stack.len() {
+                    return false;
+                }
+                stack[depth] = b;
+                depth += 1;
+            }
+            b'}' => {
+                if depth == 0 || stack[depth - 1] != b'{' {
+                    return false;
+                }
+                depth -= 1;
+            }
+            b']' => {
+                if depth == 0 || stack[depth - 1] != b'[' {
+                    return false;
+                }
+                depth -= 1;
+            }
             _ => {}
         }
-        if stack.is_empty() && b != bytes[bytes.len() - 1] {
+        if depth == 0 && idx + 1 < bytes.len() {
             // Closed root container before the end of input.
             return false;
         }
     }
 
-    !in_string && stack.is_empty()
+    !in_string && depth == 0
 }
 
 /// Classifies clipboard text into a `ContentBadge` without regex or external crates.

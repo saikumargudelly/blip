@@ -228,7 +228,9 @@ fn handle_clipboard_update(
                 units.push(u);
             }
             if let Some(text) = decode_bounded_utf16(&units) {
+                drop(units);
                 let _ = ingestor.ingest_text(&text);
+                drop(text);
             }
         });
     }

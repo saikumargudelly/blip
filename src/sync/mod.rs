@@ -1137,27 +1137,36 @@ fn spawn_udp_beacon_task(
         );
         let mut buf = [0u8; 512];
         let mut tick = tokio::time::interval(Duration::from_millis(1500));
+        let mut empty_probes: u32 = 0;
 
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    let has_peers = !discovered.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                    if has_peers {
+                        empty_probes = 0;
+                    } else {
+                        empty_probes = empty_probes.saturating_add(1);
+                        // After 20 active probes (30s) with no peers, back off to ~6s cadence.
+                        if empty_probes > 20 && !empty_probes.is_multiple_of(4) {
+                            continue;
+                        }
+                    }
                     let _ = sock.send_to(beacon.as_bytes(), ("255.255.255.255", UDP_BEACON_PORT)).await;
                 }
                 recv_res = sock.recv_from(&mut buf) => {
                     let Ok((n, src)) = recv_res else { continue; };
                     let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue; };
-                    let parts: Vec<&str> = text.split('|').collect();
-                    let kind = parts.first().copied().unwrap_or("");
-                    if (kind == "BEACON" || kind == "BEACON_ACK") && parts.len() >= 4 {
-                        let pid = parts[1];
-                        if pid.is_empty() || pid == local_id {
+                    let mut parts = text.split('|');
+                    let kind = parts.next().unwrap_or("");
+                    if kind == "BEACON" || kind == "BEACON_ACK" {
+                        let Some(pid) = parts.next().filter(|s| !s.is_empty() && *s != local_id) else {
                             continue;
-                        }
-                        let name = parts[2];
-                        let Ok(port) = parts[3].trim().parse::<u16>() else { continue; };
-                        if port == 0 {
+                        };
+                        let Some(name) = parts.next() else { continue; };
+                        let Some(port) = parts.next().and_then(|s| s.trim().parse::<u16>().ok()).filter(|&p| p > 0) else {
                             continue;
-                        }
+                        };
                         let peer_addr = SocketAddr::new(src.ip(), port);
                         let is_new = {
                             let mut guard = discovered.lock().unwrap_or_else(|e| e.into_inner());
@@ -1173,6 +1182,9 @@ fn spawn_udp_beacon_task(
                             }
                             changed
                         };
+                        if is_new {
+                            empty_probes = 0;
+                        }
                         // Stateful firewall pinhole reply only on BEACON (never on BEACON_ACK) to prevent ping-pong storms.
                         if kind == "BEACON" {
                             let _ = sock.send_to(beacon_ack.as_bytes(), src).await;
@@ -1182,12 +1194,13 @@ fn spawn_udp_beacon_task(
                                 wake();
                             }
                         }
-                    } else if parts.first() == Some(&"CONNECT_REQ") && parts.len() >= 3 {
-                        let Ok(port) = parts[1].trim().parse::<u16>() else { continue; };
-                        let pin = parts[2].trim().to_owned();
-                        if port == 0 {
+                    } else if kind == "CONNECT_REQ" {
+                        let Some(port) = parts.next().and_then(|s| s.trim().parse::<u16>().ok()).filter(|&p| p > 0) else {
                             continue;
-                        }
+                        };
+                        let Some(pin) = parts.next().map(|s| s.trim().to_owned()) else {
+                            continue;
+                        };
                         let target_addr = SocketAddr::new(src.ip(), port);
                         let db_p = db_path.clone();
                         let id_c = identity.clone();

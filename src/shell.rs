@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::sync::{atomic::AtomicBool, Arc};
+use std::time::{Duration, Instant};
 
 use crate::classify::{classify_content, ContentBadge};
 use crate::db::{now_epoch_ms, AppConfig, ClipboardEntry, ClipboardStore, SearchMode, TrustedPeer};
@@ -10,7 +11,7 @@ use crate::hotkey::{
 use crate::paste::{
     clear_os_clipboard, spawn_paste_background, ArboardClipboardWriter, ClipboardWriter,
 };
-use crate::picker::PickerState;
+use crate::picker::{reclaim_idle_memory, PickerState};
 use crate::platform::PlatformWindow;
 use crate::sync::{parse_slash_command, SlashCommand, SyncGuard, SyncHandle};
 use crate::watcher::{SuppressionRegistry, WatcherGuard};
@@ -194,7 +195,7 @@ pub struct BlipApp {
     first_frame_settled: bool,
     was_visible: bool,
     summoned_generation: Option<u64>,
-    needs_idle_compact: bool,
+    pending_idle_trim_at: Option<Instant>,
 }
 
 impl BlipApp {
@@ -284,7 +285,7 @@ impl BlipApp {
             first_frame_settled: false,
             was_visible: false,
             summoned_generation: None,
-            needs_idle_compact: false,
+            pending_idle_trim_at: None,
         }
     }
 
@@ -296,13 +297,30 @@ impl BlipApp {
         }
     }
 
+    fn clear_settings_transient_state(&mut self) {
+        self.cached_trusted_peers = Vec::new();
+        self.ignore_input = String::new();
+        self.pair_target_input = String::new();
+        self.pair_pin_input = String::new();
+        self.recorded_hotkey_draft = None;
+        self.recording_hotkey = false;
+        self.status_banner = None;
+    }
+
     fn set_preferences_open(&mut self, ctx: &egui::Context, open: bool) {
+        let was_open = self.show_preferences;
         self.show_preferences = open;
         self.recording_hotkey = false;
         self.recorded_hotkey_draft = None;
         if open {
+            self.pending_idle_trim_at = None;
             self.cached_db_count = self.store.count().unwrap_or(0);
             self.refresh_trusted_peers();
+        } else {
+            self.clear_settings_transient_state();
+            if was_open {
+                self.pending_idle_trim_at = Some(Instant::now() + Duration::from_millis(150));
+            }
         }
         let (w, h) = ctx
             .input(|i| i.viewport().inner_rect.map(|r| (r.width(), r.height())))
@@ -335,7 +353,9 @@ impl BlipApp {
             .dismiss_generation(Some(expected_generation))
         {
             self.was_visible = false;
-            self.needs_idle_compact = true;
+            self.pending_idle_trim_at = Some(Instant::now() + Duration::from_millis(150));
+            self.query = String::new();
+            self.clear_settings_transient_state();
             self.picker.clear_for_idle();
             let restored = self.platform.hide_and_restore_focus(restore_focus);
             self.sink.set_panel_visible(false);
@@ -354,7 +374,7 @@ impl BlipApp {
         if !self.first_frame_settled {
             self.first_frame_settled = true;
             if !snap.visible {
-                self.needs_idle_compact = true;
+                self.pending_idle_trim_at = Some(Instant::now() + Duration::from_millis(150));
                 self.platform.hide_and_restore_focus(false);
                 self.sink.set_panel_visible(false);
                 return;
@@ -365,20 +385,16 @@ impl BlipApp {
             if self.was_visible {
                 // Hotkey-toggle hide occurred on background thread; perform main-thread OS hide & restore.
                 self.was_visible = false;
-                self.needs_idle_compact = true;
+                self.pending_idle_trim_at = Some(Instant::now() + Duration::from_millis(150));
+                self.query = String::new();
+                self.clear_settings_transient_state();
                 self.picker.clear_for_idle();
                 self.platform.hide_and_restore_focus(true);
-            }
-            if self.needs_idle_compact {
-                self.needs_idle_compact = false;
-                #[cfg(target_os = "macos")]
-                crate::hotkey::release_idle_allocator_pages();
             }
             return;
         }
 
         self.was_visible = true;
-        self.needs_idle_compact = true;
 
         if self.summoned_generation != Some(snap.generation) {
             self.summoned_generation = Some(snap.generation);
@@ -2007,7 +2023,20 @@ impl eframe::App for BlipApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(deadline) = self.pending_idle_trim_at {
+            let window_reopened = self.visibility.is_visible() && !self.was_visible;
+            if window_reopened || self.show_preferences {
+                self.pending_idle_trim_at = None;
+            } else if Instant::now() >= deadline {
+                self.pending_idle_trim_at = None;
+                reclaim_idle_memory();
+            }
+        }
+        let had_pending = self.pending_idle_trim_at.is_some();
         self.step_ui(ctx);
+        if !had_pending && self.pending_idle_trim_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(160));
+        }
     }
 }
 

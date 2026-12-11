@@ -211,6 +211,8 @@ impl ClipboardStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 2000;
+            PRAGMA cache_size = -512;
+            PRAGMA mmap_size = 0;
 
             CREATE TABLE IF NOT EXISTS entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

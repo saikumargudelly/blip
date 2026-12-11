@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use global_hotkey::hotkey::{HotKey, Modifiers};
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{
     class, declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass,
@@ -21,7 +21,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol,
-    NSPoint, NSRect, NSSize, NSString,
+    NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 
 use crate::classify::{classify_content, ContentBadge};
@@ -35,7 +35,7 @@ use crate::macos_settings::{
     SettingsRefs,
 };
 use crate::paste::{clear_os_clipboard, ClipboardWriter};
-use crate::picker::PickerState;
+use crate::picker::{reclaim_idle_memory, PickerState};
 use crate::platform::macos::MacOsPlatformWindow;
 use crate::platform::PlatformWindow;
 use crate::sync::{parse_slash_command, SlashCommand, SyncHandle};
@@ -184,6 +184,7 @@ struct MacOsUiState {
     footer_sep_ptr: usize,
     pair_btn_ptr: usize,
     thumb_cache: Vec<(i64, Retained<NSImage>)>,
+    pending_purge_timer: Option<Retained<NSTimer>>,
     // Tabbed Settings refs
     settings: SettingsRefs,
     paired_peer_ids: Vec<String>,
@@ -192,26 +193,37 @@ struct MacOsUiState {
 
 const MAX_THUMB_CACHE: usize = 20;
 
-impl MacOsUiState {
-    fn get_or_load_thumb(&mut self, entry_id: i64) -> Option<Retained<NSImage>> {
-        if let Some(pos) = self.thumb_cache.iter().position(|(id, _)| *id == entry_id) {
-            let item = self.thumb_cache.remove(pos);
-            let cloned = item.1.clone();
-            self.thumb_cache.push(item);
-            return Some(cloned);
-        }
-        let thumb_bytes = self.store.get_image_thumb(entry_id).ok().flatten()?;
+fn load_or_cache_thumb(
+    thumb_cache: &mut Vec<(i64, Retained<NSImage>)>,
+    store: &ClipboardStore,
+    entry_id: i64,
+) -> Option<Retained<NSImage>> {
+    if let Some(pos) = thumb_cache.iter().position(|(id, _)| *id == entry_id) {
+        let item = thumb_cache.remove(pos);
+        let cloned = item.1.clone();
+        thumb_cache.push(item);
+        return Some(cloned);
+    }
+    autoreleasepool(|_| {
+        let thumb_bytes = store.get_image_thumb(entry_id).ok().flatten()?;
         let ns_data = objc2_foundation::NSData::with_bytes(&thumb_bytes);
         let img: Option<Retained<NSImage>> =
             unsafe { msg_send_id![NSImage::alloc(), initWithData: &*ns_data] };
         let img = img?;
-        if self.thumb_cache.len() >= MAX_THUMB_CACHE {
-            self.thumb_cache.remove(0);
+        if thumb_cache.len() >= MAX_THUMB_CACHE {
+            thumb_cache.remove(0);
         }
-        self.thumb_cache.push((entry_id, img.clone()));
+        thumb_cache.push((entry_id, img.clone()));
         Some(img)
-    }
+    })
+}
 
+impl MacOsUiState {
+    fn cancel_pending_purge(&mut self) {
+        if let Some(timer) = self.pending_purge_timer.take() {
+            unsafe { timer.invalidate() };
+        }
+    }
     fn active_panel_size(&self) -> (f64, f64) {
         if self.show_preferences {
             (
@@ -527,6 +539,21 @@ struct RowViewIvars {
     controller_ptr: Cell<usize>,
     tracking_ptr: Cell<usize>,
     actions_ptr: Cell<usize>,
+    thumb_ptr: Cell<usize>,
+    swatch_ptr: Cell<usize>,
+    hint_ptr: Cell<usize>,
+    pin_btn_ptr: Cell<usize>,
+    del_btn_ptr: Cell<usize>,
+    pin_lbl_ptr: Cell<usize>,
+    tag_lbl_ptr: Cell<usize>,
+    dev_lbl_ptr: Cell<usize>,
+    preview_lbl_ptr: Cell<usize>,
+    badge_lbl_ptr: Cell<usize>,
+    age_lbl_ptr: Cell<usize>,
+    img_preview_ptr: Cell<usize>,
+    body_lbl_ptr: Cell<usize>,
+    paste_hint_ptr: Cell<usize>,
+    cached_pin_icon: Cell<Option<bool>>,
 }
 
 declare_class!(
@@ -659,19 +686,323 @@ declare_class!(
 );
 
 impl BlipRowView {
-    fn new(
+    fn new_pooled(
         mtm: MainThreadMarker,
         frame: NSRect,
         row: usize,
         controller_ptr: usize,
+        target: &BlipAppKitController,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(RowViewIvars {
             row_index: Cell::new(row),
             controller_ptr: Cell::new(controller_ptr),
             tracking_ptr: Cell::new(0),
             actions_ptr: Cell::new(0),
+            thumb_ptr: Cell::new(0),
+            swatch_ptr: Cell::new(0),
+            hint_ptr: Cell::new(0),
+            pin_btn_ptr: Cell::new(0),
+            del_btn_ptr: Cell::new(0),
+            pin_lbl_ptr: Cell::new(0),
+            tag_lbl_ptr: Cell::new(0),
+            dev_lbl_ptr: Cell::new(0),
+            preview_lbl_ptr: Cell::new(0),
+            badge_lbl_ptr: Cell::new(0),
+            age_lbl_ptr: Cell::new(0),
+            img_preview_ptr: Cell::new(0),
+            body_lbl_ptr: Cell::new(0),
+            paste_hint_ptr: Cell::new(0),
+            cached_pin_icon: Cell::new(None),
         });
-        unsafe { msg_send_id![super(this), initWithFrame: frame] }
+        let cell: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
+        unsafe {
+            let _: () = msg_send![&*cell, setIdentifier: ns_string!("blip_row")];
+        }
+
+        let lbl_col = unsafe { NSColor::labelColor() };
+        let sec_col = unsafe { NSColor::secondaryLabelColor() };
+        let ter_col = unsafe { NSColor::tertiaryLabelColor() };
+        let pin_col = unsafe { NSColor::systemYellowColor() };
+
+        let thumb_view: Retained<NSImageView> = unsafe {
+            msg_send_id![
+                mtm.alloc::<NSImageView>(),
+                initWithFrame: NSRect::new(NSPoint::new(8.0, 4.0), NSSize::new(20.0, 20.0))
+            ]
+        };
+        unsafe {
+            let _: () = msg_send![&thumb_view, setImageScaling: 3_usize];
+            thumb_view.setWantsLayer(true);
+            let t_layer: Option<Retained<AnyObject>> = msg_send_id![&thumb_view, layer];
+            if let Some(layer) = t_layer {
+                let _: () = msg_send![&layer, setCornerRadius: 4.0_f64];
+                let _: () = msg_send![&layer, setMasksToBounds: true];
+            }
+            thumb_view.setHidden(true);
+            cell.addSubview(&thumb_view);
+        }
+        cell.ivars()
+            .thumb_ptr
+            .set(Retained::as_ptr(&thumb_view) as usize);
+
+        let swatch = unsafe {
+            NSView::initWithFrame(
+                mtm.alloc::<NSView>(),
+                NSRect::new(NSPoint::new(8.0, 9.0), NSSize::new(10.0, 10.0)),
+            )
+        };
+        unsafe {
+            swatch.setWantsLayer(true);
+            let layer: Option<Retained<AnyObject>> = msg_send_id![&swatch, layer];
+            if let Some(layer) = layer {
+                let _: () = msg_send![&layer, setCornerRadius: 3.0_f64];
+            }
+            swatch.setHidden(true);
+            cell.addSubview(&swatch);
+        }
+        cell.ivars()
+            .swatch_ptr
+            .set(Retained::as_ptr(&swatch) as usize);
+
+        let hint_lbl = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(0.0, 6.0), NSSize::new(28.0, 16.0)),
+            11.0,
+            &ter_col,
+        );
+        unsafe {
+            hint_lbl.setAlignment(NSTextAlignment::Right);
+            hint_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
+            hint_lbl.setHidden(true);
+            cell.addSubview(&hint_lbl);
+        }
+        cell.ivars()
+            .hint_ptr
+            .set(Retained::as_ptr(&hint_lbl) as usize);
+
+        let actions_view = unsafe {
+            NSView::initWithFrame(
+                mtm.alloc::<NSView>(),
+                NSRect::new(NSPoint::new(0.0, 4.0), NSSize::new(38.0, 20.0)),
+            )
+        };
+        let pin_btn = make_symbol_button(
+            mtm,
+            "pin",
+            "Pin (⌘P)",
+            NSRect::new(NSPoint::new(0.0, 1.0), NSSize::new(18.0, 18.0)),
+            target,
+            sel!(rowPinClicked:),
+            row as isize,
+        );
+        let del_btn = make_symbol_button(
+            mtm,
+            "trash",
+            "Delete (⌥⌫)",
+            NSRect::new(NSPoint::new(20.0, 1.0), NSSize::new(18.0, 18.0)),
+            target,
+            sel!(rowDeleteClicked:),
+            row as isize,
+        );
+        unsafe {
+            actions_view.addSubview(&pin_btn);
+            actions_view.addSubview(&del_btn);
+            actions_view.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
+            actions_view.setHidden(true);
+            cell.addSubview(&actions_view);
+        }
+        cell.ivars()
+            .actions_ptr
+            .set(Retained::as_ptr(&actions_view) as usize);
+        cell.ivars()
+            .pin_btn_ptr
+            .set(Retained::as_ptr(&pin_btn) as usize);
+        cell.ivars()
+            .del_btn_ptr
+            .set(Retained::as_ptr(&del_btn) as usize);
+
+        let pin_lbl = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(0.0, 6.0), NSSize::new(14.0, 16.0)),
+            11.0,
+            &pin_col,
+        );
+        unsafe {
+            pin_lbl.setStringValue(ns_string!("★"));
+            pin_lbl.setAlignment(NSTextAlignment::Center);
+            pin_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
+            pin_lbl.setHidden(true);
+            cell.addSubview(&pin_lbl);
+        }
+        cell.ivars()
+            .pin_lbl_ptr
+            .set(Retained::as_ptr(&pin_lbl) as usize);
+
+        let tag_lbl = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(0.0, 6.0), NSSize::new(40.0, 15.0)),
+            9.5,
+            &ter_col,
+        );
+        unsafe {
+            tag_lbl.setAlignment(NSTextAlignment::Right);
+            tag_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
+            tag_lbl.setHidden(true);
+            cell.addSubview(&tag_lbl);
+        }
+        cell.ivars()
+            .tag_lbl_ptr
+            .set(Retained::as_ptr(&tag_lbl) as usize);
+
+        let dev_lbl = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(0.0, 6.0), NSSize::new(40.0, 16.0)),
+            10.0,
+            &sec_col,
+        );
+        unsafe {
+            dev_lbl.setAlignment(NSTextAlignment::Center);
+            dev_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
+            dev_lbl.setHidden(true);
+            cell.addSubview(&dev_lbl);
+        }
+        cell.ivars()
+            .dev_lbl_ptr
+            .set(Retained::as_ptr(&dev_lbl) as usize);
+
+        let preview_lbl = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(8.0, 5.0), NSSize::new(200.0, 18.0)),
+            13.0,
+            &lbl_col,
+        );
+        unsafe {
+            if let Some(cell_obj) = preview_lbl.cell() {
+                let _: () = msg_send![&cell_obj, setLineBreakMode: 4_usize];
+            }
+            preview_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
+            cell.addSubview(&preview_lbl);
+        }
+        cell.ivars()
+            .preview_lbl_ptr
+            .set(Retained::as_ptr(&preview_lbl) as usize);
+
+        let badge_lbl = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(8.0, 0.0), NSSize::new(140.0, 15.0)),
+            10.0,
+            &sec_col,
+        );
+        badge_lbl.setHidden(true);
+        unsafe { cell.addSubview(&badge_lbl) };
+        cell.ivars()
+            .badge_lbl_ptr
+            .set(Retained::as_ptr(&badge_lbl) as usize);
+
+        let age_lbl = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(90.0, 15.0)),
+            10.0,
+            &ter_col,
+        );
+        unsafe {
+            age_lbl.setAlignment(NSTextAlignment::Right);
+            age_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
+            age_lbl.setHidden(true);
+            cell.addSubview(&age_lbl);
+        }
+        cell.ivars()
+            .age_lbl_ptr
+            .set(Retained::as_ptr(&age_lbl) as usize);
+
+        let img_preview: Retained<NSImageView> = unsafe {
+            msg_send_id![
+                mtm.alloc::<NSImageView>(),
+                initWithFrame: NSRect::new(NSPoint::new(8.0, 22.0), NSSize::new(200.0, 80.0))
+            ]
+        };
+        unsafe {
+            let _: () = msg_send![&img_preview, setImageScaling: 0_usize];
+            img_preview.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
+            img_preview.setHidden(true);
+            cell.addSubview(&img_preview);
+        }
+        cell.ivars()
+            .img_preview_ptr
+            .set(Retained::as_ptr(&img_preview) as usize);
+
+        let body_lbl = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(8.0, 24.0), NSSize::new(200.0, 76.0)),
+            11.5,
+            &sec_col,
+        );
+        unsafe {
+            body_lbl.setMaximumNumberOfLines(4);
+            body_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
+            if let Some(cell_obj) = body_lbl.cell() {
+                cell_obj.setWraps(true);
+                let _: () = msg_send![&cell_obj, setLineBreakMode: 4_usize];
+            }
+            body_lbl.setHidden(true);
+            cell.addSubview(&body_lbl);
+        }
+        cell.ivars()
+            .body_lbl_ptr
+            .set(Retained::as_ptr(&body_lbl) as usize);
+
+        let paste_hint = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(0.0, 6.0), NSSize::new(140.0, 14.0)),
+            10.0,
+            &ter_col,
+        );
+        unsafe {
+            paste_hint.setStringValue(ns_string!("Press Enter to paste"));
+            paste_hint.setAlignment(NSTextAlignment::Right);
+            paste_hint.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
+            paste_hint.setHidden(true);
+            cell.addSubview(&paste_hint);
+        }
+        cell.ivars()
+            .paste_hint_ptr
+            .set(Retained::as_ptr(&paste_hint) as usize);
+
+        cell
+    }
+}
+
+fn shortcut_hint_ns(row_idx: usize) -> &'static NSString {
+    match row_idx {
+        0 => ns_string!("⌘1"),
+        1 => ns_string!("⌘2"),
+        2 => ns_string!("⌘3"),
+        3 => ns_string!("⌘4"),
+        4 => ns_string!("⌘5"),
+        5 => ns_string!("⌘6"),
+        6 => ns_string!("⌘7"),
+        7 => ns_string!("⌘8"),
+        8 => ns_string!("⌘9"),
+        _ => ns_string!(""),
+    }
+}
+
+fn badge_label_ns(badge: &ContentBadge) -> &'static NSString {
+    match badge {
+        ContentBadge::Plain => ns_string!("Plain Text"),
+        ContentBadge::Url => ns_string!("URL"),
+        ContentBadge::Color(_) => ns_string!("Color"),
+        ContentBadge::Json => ns_string!("JSON"),
+        ContentBadge::Multiline(_) => ns_string!("Multiline"),
     }
 }
 
@@ -883,6 +1214,18 @@ declare_class!(
             let btn = unsafe { &*(btn_obj as *const AnyObject as *const NSButton) };
             let row = unsafe { btn.tag() } as usize;
             self.delete_row_at(row);
+        }
+
+        #[method(deferredIdlePurge:)]
+        fn deferred_idle_purge(&self, _timer: Option<&NSTimer>) {
+            let should_reclaim = {
+                let mut st = self.ivars().state.borrow_mut();
+                st.pending_purge_timer = None;
+                !st.show_preferences
+            };
+            if should_reclaim {
+                reclaim_idle_memory();
+            }
         }
 
         #[method(clearHistoryClicked:)]
@@ -1234,388 +1577,332 @@ declare_class!(
 impl BlipAppKitController {
     fn build_row_view(&self, table_view: &NSTableView, row_idx: usize) -> Option<Retained<NSView>> {
         let mtm = MainThreadMarker::from(self);
-        let (
-            entry_id,
-            _entry_hash,
-            entry_content,
-            entry_copied_at_ms,
-            entry_origin,
-            entry_source_device,
-            is_image,
-            image_width,
-            image_height,
-            is_expanded,
-            is_selected,
-            is_pinned,
-            controller_ptr,
-            thumb_img,
-        ) = {
+        let width = table_view.bounds().size.width.max(280.0);
+        let controller_ptr = (self as *const Self) as usize;
+        let reused: Option<Retained<NSView>> = unsafe {
+            msg_send_id![table_view, makeViewWithIdentifier: ns_string!("blip_row"), owner: self]
+        };
+        let cell = match reused.and_then(|v| {
+            let is_row: Bool = unsafe { msg_send![&*v, isKindOfClass: BlipRowView::class()] };
+            if is_row.as_bool() {
+                Some(unsafe { Retained::cast::<BlipRowView>(v) })
+            } else {
+                None
+            }
+        }) {
+            Some(existing) => existing,
+            None => BlipRowView::new_pooled(
+                mtm,
+                NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(width, COMPACT_ROW_HEIGHT),
+                ),
+                row_idx,
+                controller_ptr,
+                self,
+            ),
+        };
+
+        {
             let mut st = self.ivars().state.borrow_mut();
-            let is_expanded = st.hover_accordion && st.hovered_row == Some(row_idx);
-            let is_selected = st.picker.selected_index() == row_idx;
-            let controller_ptr = st.controller_ptr;
-            let (_, entry) = st.picker.filtered_entries().nth(row_idx)?;
-            let entry_id = entry.id;
-            let entry_hash = entry.content_hash.clone();
-            let entry_content = entry.content.clone();
-            let entry_copied_at_ms = entry.copied_at_ms;
-            let entry_origin = entry.origin.clone();
-            let entry_source_device = entry.source_device.clone();
+            let MacOsUiState {
+                ref picker,
+                ref store,
+                ref pinned_hashes,
+                ref mut thumb_cache,
+                hover_accordion,
+                hovered_row,
+                ..
+            } = *st;
+            let is_expanded = hover_accordion && hovered_row == Some(row_idx);
+            let is_selected = picker.selected_index() == row_idx;
+            let (_, entry) = picker.filtered_entries().nth(row_idx)?;
             let is_image = entry.is_image;
-            let image_width = entry.image_width;
-            let image_height = entry.image_height;
-            let is_pinned = st.pinned_hashes.contains(&entry_hash);
+            let is_pinned = pinned_hashes.contains(&entry.content_hash);
             let thumb_img = if is_image {
-                st.get_or_load_thumb(entry_id)
+                load_or_cache_thumb(thumb_cache, store, entry.id)
             } else {
                 None
             };
-            (
-                entry_id,
-                entry_hash,
-                entry_content,
-                entry_copied_at_ms,
-                entry_origin,
-                entry_source_device,
-                is_image,
-                image_width,
-                image_height,
-                is_expanded,
-                is_selected,
-                is_pinned,
-                controller_ptr,
-                thumb_img,
-            )
-        };
-        let _ = entry_id;
-        let width = table_view.bounds().size.width.max(280.0);
-        let height = if is_expanded {
-            EXPANDED_ROW_HEIGHT
-        } else {
-            COMPACT_ROW_HEIGHT
-        };
-        let cell = BlipRowView::new(
-            mtm,
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
-            row_idx,
-            controller_ptr,
-        );
-        unsafe {
-            cell.setWantsLayer(true);
-            if is_expanded || is_selected {
-                let bg = if is_expanded {
-                    NSColor::colorWithCalibratedWhite_alpha(1.0, 0.08)
+
+            let height = if is_expanded {
+                EXPANDED_ROW_HEIGHT
+            } else {
+                COMPACT_ROW_HEIGHT
+            };
+            cell.ivars().row_index.set(row_idx);
+            cell.ivars().controller_ptr.set(controller_ptr);
+            unsafe {
+                cell.setFrame(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(width, height),
+                ));
+                if is_expanded || is_selected {
+                    cell.setWantsLayer(true);
+                    let bg = if is_expanded {
+                        NSColor::colorWithCalibratedWhite_alpha(1.0, 0.08)
+                    } else {
+                        NSColor::colorWithCalibratedWhite_alpha(1.0, 0.06)
+                    };
+                    let layer: Option<Retained<AnyObject>> = msg_send_id![&*cell, layer];
+                    if let Some(layer) = layer {
+                        let cg_color: *const c_void = msg_send![&bg, CGColor];
+                        let _: () = msg_send![&layer, setBackgroundColor: cg_color];
+                        let _: () = msg_send![&layer, setCornerRadius: 6.0_f64];
+                    }
                 } else {
-                    NSColor::colorWithCalibratedWhite_alpha(1.0, 0.06)
-                };
-                let layer: Option<Retained<AnyObject>> = msg_send_id![&cell, layer];
-                if let Some(layer) = layer {
-                    let cg_color: *const c_void = msg_send![&bg, CGColor];
-                    let _: () = msg_send![&layer, setBackgroundColor: cg_color];
-                    let _: () = msg_send![&layer, setCornerRadius: 6.0_f64];
+                    let layer: Option<Retained<AnyObject>> = msg_send_id![&*cell, layer];
+                    if let Some(layer) = layer {
+                        let clear: *const c_void = core::ptr::null();
+                        let _: () = msg_send![&layer, setBackgroundColor: clear];
+                    }
+                    cell.setWantsLayer(false);
                 }
             }
-        }
 
-        let badge = classify_content(&entry_content);
-        let mut left_x = 8.0_f64;
-        let top_y = height - COMPACT_ROW_HEIGHT;
+            let badge = classify_content(&entry.content);
+            let mut left_x = 8.0_f64;
+            let top_y = height - COMPACT_ROW_HEIGHT;
 
-        if is_image {
-            if let Some(ref img) = thumb_img {
-                let thumb_view: Retained<NSImageView> = unsafe {
-                    msg_send_id![
-                        mtm.alloc::<NSImageView>(),
-                        initWithFrame: NSRect::new(
+            let thumb_view = unsafe { &*(cell.ivars().thumb_ptr.get() as *const NSImageView) };
+            let swatch = unsafe { &*(cell.ivars().swatch_ptr.get() as *const NSView) };
+            if is_image {
+                swatch.setHidden(true);
+                if let Some(ref img) = thumb_img {
+                    unsafe {
+                        thumb_view.setImage(Some(img));
+                        thumb_view.setFrame(NSRect::new(
                             NSPoint::new(left_x, top_y + 4.0),
                             NSSize::new(20.0, 20.0),
-                        )
-                    ]
-                };
-                unsafe {
-                    thumb_view.setImage(Some(img));
-                    let _: () = msg_send![&thumb_view, setImageScaling: 3_usize];
-                    thumb_view.setWantsLayer(true);
-                    let t_layer: Option<Retained<AnyObject>> = msg_send_id![&thumb_view, layer];
-                    if let Some(layer) = t_layer {
-                        let _: () = msg_send![&layer, setCornerRadius: 4.0_f64];
-                        let _: () = msg_send![&layer, setMasksToBounds: true];
+                        ));
                     }
-                    cell.addSubview(&thumb_view);
+                    thumb_view.setHidden(false);
+                } else {
+                    unsafe { thumb_view.setImage(None) };
+                    thumb_view.setHidden(true);
+                }
+                left_x += 26.0;
+            } else {
+                unsafe { thumb_view.setImage(None) };
+                thumb_view.setHidden(true);
+                if let ContentBadge::Color(c) = badge {
+                    unsafe {
+                        swatch.setFrame(NSRect::new(
+                            NSPoint::new(left_x, top_y + 9.0),
+                            NSSize::new(10.0, 10.0),
+                        ));
+                        let ns_col = NSColor::colorWithCalibratedRed_green_blue_alpha(
+                            f64::from(c.0) / 255.0,
+                            f64::from(c.1) / 255.0,
+                            f64::from(c.2) / 255.0,
+                            f64::from(c.3) / 255.0,
+                        );
+                        let layer: Option<Retained<AnyObject>> = msg_send_id![swatch, layer];
+                        if let Some(layer) = layer {
+                            let cg_color: *const c_void = msg_send![&ns_col, CGColor];
+                            let _: () = msg_send![&layer, setBackgroundColor: cg_color];
+                        }
+                    }
+                    swatch.setHidden(false);
+                    left_x += 16.0;
+                } else {
+                    swatch.setHidden(true);
                 }
             }
-            left_x += 26.0;
-        } else if let ContentBadge::Color(c) = badge {
-            let swatch = unsafe {
-                NSView::initWithFrame(
-                    mtm.alloc::<NSView>(),
-                    NSRect::new(NSPoint::new(left_x, top_y + 9.0), NSSize::new(10.0, 10.0)),
-                )
-            };
-            unsafe {
-                swatch.setWantsLayer(true);
-                let ns_col = NSColor::colorWithCalibratedRed_green_blue_alpha(
-                    f64::from(c.0) / 255.0,
-                    f64::from(c.1) / 255.0,
-                    f64::from(c.2) / 255.0,
-                    f64::from(c.3) / 255.0,
-                );
-                let layer: Option<Retained<AnyObject>> = msg_send_id![&swatch, layer];
-                if let Some(layer) = layer {
-                    let cg_color: *const c_void = msg_send![&ns_col, CGColor];
-                    let _: () = msg_send![&layer, setBackgroundColor: cg_color];
-                    let _: () = msg_send![&layer, setCornerRadius: 3.0_f64];
+
+            let mut right_x = width - 8.0;
+            let hint_lbl = unsafe { &*(cell.ivars().hint_ptr.get() as *const NSTextField) };
+            if row_idx < 9 {
+                let hint_w = 28.0;
+                right_x -= hint_w;
+                unsafe {
+                    hint_lbl.setStringValue(shortcut_hint_ns(row_idx));
+                    hint_lbl.setFrame(NSRect::new(
+                        NSPoint::new(right_x, top_y + 6.0),
+                        NSSize::new(hint_w, 16.0),
+                    ));
                 }
-                cell.addSubview(&swatch);
+                hint_lbl.setHidden(false);
+                right_x -= 4.0;
+            } else {
+                hint_lbl.setHidden(true);
             }
-            left_x += 16.0;
-        }
 
-        let mut right_x = width - 8.0;
-        if row_idx < 9 {
-            let hint = format!("⌘{}", row_idx + 1);
-            let hint_w = 28.0;
-            right_x -= hint_w;
-            let col = unsafe { NSColor::tertiaryLabelColor() };
-            let hint_lbl = make_label(
-                mtm,
-                &hint,
-                NSRect::new(
-                    NSPoint::new(right_x, top_y + 6.0),
-                    NSSize::new(hint_w, 16.0),
-                ),
-                11.0,
-                &col,
-            );
+            let actions_w = 38.0;
+            let actions_view = unsafe { &*(cell.ivars().actions_ptr.get() as *const NSView) };
+            let pin_btn = unsafe { &*(cell.ivars().pin_btn_ptr.get() as *const NSButton) };
+            let del_btn = unsafe { &*(cell.ivars().del_btn_ptr.get() as *const NSButton) };
             unsafe {
-                hint_lbl.setAlignment(NSTextAlignment::Right);
-                hint_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
-                cell.addSubview(&hint_lbl);
-            }
-            right_x -= 4.0;
-        }
-
-        let actions_w = 38.0;
-        let actions_view = unsafe {
-            NSView::initWithFrame(
-                mtm.alloc::<NSView>(),
-                NSRect::new(
+                actions_view.setFrame(NSRect::new(
                     NSPoint::new(right_x - actions_w, top_y + 4.0),
                     NSSize::new(actions_w, 20.0),
-                ),
-            )
-        };
-        actions_view.setHidden(!is_expanded);
-        let pin_sym = if is_pinned { "pin.fill" } else { "pin" };
-        let pin_btn = make_symbol_button(
-            mtm,
-            pin_sym,
-            "Pin (⌘P)",
-            NSRect::new(NSPoint::new(0.0, 1.0), NSSize::new(18.0, 18.0)),
-            self,
-            sel!(rowPinClicked:),
-            row_idx as isize,
-        );
-        let del_btn = make_symbol_button(
-            mtm,
-            "trash",
-            "Delete (⌥⌫)",
-            NSRect::new(NSPoint::new(20.0, 1.0), NSSize::new(18.0, 18.0)),
-            self,
-            sel!(rowDeleteClicked:),
-            row_idx as isize,
-        );
-        unsafe {
-            actions_view.addSubview(&pin_btn);
-            actions_view.addSubview(&del_btn);
-            actions_view.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
-            cell.addSubview(&actions_view);
-        }
-        cell.ivars()
-            .actions_ptr
-            .set(Retained::as_ptr(&actions_view) as usize);
-        if is_expanded {
-            right_x -= actions_w + 4.0;
-        }
-
-        if is_pinned {
-            let pin_w = 14.0;
-            right_x -= pin_w;
-            let col = unsafe { NSColor::systemYellowColor() };
-            let pin_lbl = make_label(
-                mtm,
-                "★",
-                NSRect::new(NSPoint::new(right_x, top_y + 6.0), NSSize::new(pin_w, 16.0)),
-                11.0,
-                &col,
-            );
-            unsafe {
-                pin_lbl.setAlignment(NSTextAlignment::Center);
-                pin_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
-                cell.addSubview(&pin_lbl);
+                ));
+                pin_btn.setTag(row_idx as isize);
+                del_btn.setTag(row_idx as isize);
+                if cell.ivars().cached_pin_icon.get() != Some(is_pinned) {
+                    let sym = if is_pinned {
+                        ns_string!("pin.fill")
+                    } else {
+                        ns_string!("pin")
+                    };
+                    if let Some(img) =
+                        NSImage::imageWithSystemSymbolName_accessibilityDescription(sym, None)
+                    {
+                        img.setTemplate(true);
+                        pin_btn.setImage(Some(&img));
+                    }
+                    cell.ivars().cached_pin_icon.set(Some(is_pinned));
+                }
             }
-            right_x -= 4.0;
-        }
-
-        if !is_image && !matches!(badge, ContentBadge::Plain | ContentBadge::Color(_)) {
-            let tag_str = badge.label();
-            let tag_w = (tag_str.chars().count() as f64 * 6.0 + 8.0).min(62.0);
-            right_x -= tag_w;
-            let col = unsafe { NSColor::tertiaryLabelColor() };
-            let tag_lbl = make_label(
-                mtm,
-                tag_str,
-                NSRect::new(NSPoint::new(right_x, top_y + 6.0), NSSize::new(tag_w, 15.0)),
-                9.5,
-                &col,
-            );
-            unsafe {
-                tag_lbl.setAlignment(NSTextAlignment::Right);
-                tag_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
-                cell.addSubview(&tag_lbl);
+            actions_view.setHidden(!is_expanded);
+            if is_expanded {
+                right_x -= actions_w + 4.0;
             }
-            right_x -= 4.0;
-        }
 
-        let dev_badge = entry_source_device
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| (entry_origin == EntryOrigin::Remote.as_str()).then_some("LAN"));
-        if let Some(dev) = dev_badge {
-            let pill_w = (dev.chars().count() as f64 * 6.5 + 10.0).min(68.0);
-            right_x -= pill_w;
-            let col = unsafe { NSColor::secondaryLabelColor() };
-            let dev_lbl = make_label(
-                mtm,
-                dev,
-                NSRect::new(
-                    NSPoint::new(right_x, top_y + 6.0),
-                    NSSize::new(pill_w, 16.0),
-                ),
-                10.0,
-                &col,
-            );
-            unsafe {
-                dev_lbl.setAlignment(NSTextAlignment::Center);
-                dev_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
-                cell.addSubview(&dev_lbl);
-            }
-            right_x -= 4.0;
-        }
-
-        let preview_owned;
-        let preview: &str = if is_image {
-            preview_owned = format!("Image · {image_width}×{image_height} PNG");
-            &preview_owned
-        } else {
-            preview_owned = single_line_preview(&entry_content, 64).into_owned();
-            &preview_owned
-        };
-        let preview_w = (right_x - left_x).max(40.0);
-        let lbl_col = unsafe { NSColor::labelColor() };
-        let preview_lbl = make_label(
-            mtm,
-            preview,
-            NSRect::new(
-                NSPoint::new(left_x, top_y + 5.0),
-                NSSize::new(preview_w, 18.0),
-            ),
-            13.0,
-            &lbl_col,
-        );
-        unsafe {
-            if let Some(cell_obj) = preview_lbl.cell() {
-                let _: () = msg_send![&cell_obj, setLineBreakMode: 4_usize];
-            }
-            preview_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
-            cell.addSubview(&preview_lbl);
-        }
-
-        if is_expanded {
-            let sec_col = unsafe { NSColor::secondaryLabelColor() };
-            let ter_col = unsafe { NSColor::tertiaryLabelColor() };
-            let meta_label = if is_image {
-                format!("Image · {image_width}×{image_height}")
+            let pin_lbl = unsafe { &*(cell.ivars().pin_lbl_ptr.get() as *const NSTextField) };
+            if is_pinned {
+                let pin_w = 14.0;
+                right_x -= pin_w;
+                unsafe {
+                    pin_lbl.setFrame(NSRect::new(
+                        NSPoint::new(right_x, top_y + 6.0),
+                        NSSize::new(pin_w, 16.0),
+                    ));
+                }
+                pin_lbl.setHidden(false);
+                right_x -= 4.0;
             } else {
-                badge.label().to_owned()
-            };
-            let badge_lbl = make_label(
-                mtm,
-                &meta_label,
-                NSRect::new(NSPoint::new(8.0, top_y - 20.0), NSSize::new(140.0, 15.0)),
-                10.0,
-                &sec_col,
-            );
-            let age = format_relative_age(now_epoch_ms(), entry_copied_at_ms);
-            let age_lbl = make_label(
-                mtm,
-                &age,
-                NSRect::new(
-                    NSPoint::new(width - 98.0, top_y - 20.0),
-                    NSSize::new(90.0, 15.0),
-                ),
-                10.0,
-                &ter_col,
-            );
-            unsafe {
-                age_lbl.setAlignment(NSTextAlignment::Right);
-                age_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
-                cell.addSubview(&badge_lbl);
-                cell.addSubview(&age_lbl);
+                pin_lbl.setHidden(true);
             }
 
-            if is_image {
-                if let Some(ref img) = thumb_img {
-                    let img_preview: Retained<NSImageView> = unsafe {
-                        msg_send_id![
-                            mtm.alloc::<NSImageView>(),
-                            initWithFrame: NSRect::new(
+            let tag_lbl = unsafe { &*(cell.ivars().tag_lbl_ptr.get() as *const NSTextField) };
+            if !is_image && !matches!(badge, ContentBadge::Plain | ContentBadge::Color(_)) {
+                let tag_str = badge.label();
+                let tag_w = (tag_str.chars().count() as f64 * 6.0 + 8.0).min(62.0);
+                right_x -= tag_w;
+                unsafe {
+                    tag_lbl.setStringValue(badge_label_ns(&badge));
+                    tag_lbl.setFrame(NSRect::new(
+                        NSPoint::new(right_x, top_y + 6.0),
+                        NSSize::new(tag_w, 15.0),
+                    ));
+                }
+                tag_lbl.setHidden(false);
+                right_x -= 4.0;
+            } else {
+                tag_lbl.setHidden(true);
+            }
+
+            let dev_lbl = unsafe { &*(cell.ivars().dev_lbl_ptr.get() as *const NSTextField) };
+            let custom_dev = entry.source_device.as_deref().filter(|s| !s.is_empty());
+            let is_remote_fallback =
+                custom_dev.is_none() && entry.origin == EntryOrigin::Remote.as_str();
+            if custom_dev.is_some() || is_remote_fallback {
+                let char_len = custom_dev.map_or(3, |s| s.chars().count());
+                let pill_w = (char_len as f64 * 6.5 + 10.0).min(68.0);
+                right_x -= pill_w;
+                unsafe {
+                    match custom_dev {
+                        Some(dev) => dev_lbl.setStringValue(&NSString::from_str(dev)),
+                        None => dev_lbl.setStringValue(ns_string!("LAN")),
+                    }
+                    dev_lbl.setFrame(NSRect::new(
+                        NSPoint::new(right_x, top_y + 6.0),
+                        NSSize::new(pill_w, 16.0),
+                    ));
+                }
+                dev_lbl.setHidden(false);
+                right_x -= 4.0;
+            } else {
+                dev_lbl.setHidden(true);
+            }
+
+            let preview_lbl =
+                unsafe { &*(cell.ivars().preview_lbl_ptr.get() as *const NSTextField) };
+            let preview_w = (right_x - left_x).max(40.0);
+            unsafe {
+                if is_image {
+                    let text = format!("Image · {}×{} PNG", entry.image_width, entry.image_height);
+                    preview_lbl.setStringValue(&NSString::from_str(&text));
+                } else {
+                    let preview = single_line_preview(&entry.content, 64);
+                    preview_lbl.setStringValue(&NSString::from_str(&preview));
+                }
+                preview_lbl.setFrame(NSRect::new(
+                    NSPoint::new(left_x, top_y + 5.0),
+                    NSSize::new(preview_w, 18.0),
+                ));
+            }
+
+            let badge_lbl = unsafe { &*(cell.ivars().badge_lbl_ptr.get() as *const NSTextField) };
+            let age_lbl = unsafe { &*(cell.ivars().age_lbl_ptr.get() as *const NSTextField) };
+            let img_preview =
+                unsafe { &*(cell.ivars().img_preview_ptr.get() as *const NSImageView) };
+            let body_lbl = unsafe { &*(cell.ivars().body_lbl_ptr.get() as *const NSTextField) };
+            let paste_hint = unsafe { &*(cell.ivars().paste_hint_ptr.get() as *const NSTextField) };
+
+            if is_expanded {
+                unsafe {
+                    if is_image {
+                        let meta_label =
+                            format!("Image · {}×{}", entry.image_width, entry.image_height);
+                        badge_lbl.setStringValue(&NSString::from_str(&meta_label));
+                    } else {
+                        badge_lbl.setStringValue(badge_label_ns(&badge));
+                    }
+                    badge_lbl.setFrame(NSRect::new(
+                        NSPoint::new(8.0, top_y - 20.0),
+                        NSSize::new(140.0, 15.0),
+                    ));
+                    let age = format_relative_age(now_epoch_ms(), entry.copied_at_ms);
+                    age_lbl.setStringValue(&NSString::from_str(&age));
+                    age_lbl.setFrame(NSRect::new(
+                        NSPoint::new(width - 98.0, top_y - 20.0),
+                        NSSize::new(90.0, 15.0),
+                    ));
+                    paste_hint.setFrame(NSRect::new(
+                        NSPoint::new(width - 148.0, 6.0),
+                        NSSize::new(140.0, 14.0),
+                    ));
+                }
+                badge_lbl.setHidden(false);
+                age_lbl.setHidden(false);
+                paste_hint.setHidden(false);
+
+                if is_image {
+                    body_lbl.setHidden(true);
+                    if let Some(ref img) = thumb_img {
+                        unsafe {
+                            img_preview.setImage(Some(img));
+                            img_preview.setFrame(NSRect::new(
                                 NSPoint::new(8.0, 22.0),
                                 NSSize::new((width - 16.0).max(40.0), (top_y - 44.0).max(20.0)),
-                            )
-                        ]
-                    };
-                    unsafe {
-                        img_preview.setImage(Some(img));
-                        let _: () = msg_send![&img_preview, setImageScaling: 0_usize];
-                        img_preview
-                            .setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
-                        cell.addSubview(&img_preview);
+                            ));
+                        }
+                        img_preview.setHidden(false);
+                    } else {
+                        unsafe { img_preview.setImage(None) };
+                        img_preview.setHidden(true);
                     }
+                } else {
+                    unsafe { img_preview.setImage(None) };
+                    img_preview.setHidden(true);
+                    unsafe {
+                        body_lbl.setStringValue(&NSString::from_str(&entry.content));
+                        body_lbl.setFrame(NSRect::new(
+                            NSPoint::new(8.0, 24.0),
+                            NSSize::new((width - 16.0).max(40.0), (top_y - 46.0).max(20.0)),
+                        ));
+                    }
+                    body_lbl.setHidden(false);
                 }
             } else {
-                let body_lbl = make_label(
-                    mtm,
-                    &entry_content,
-                    NSRect::new(
-                        NSPoint::new(8.0, 24.0),
-                        NSSize::new((width - 16.0).max(40.0), (top_y - 46.0).max(20.0)),
-                    ),
-                    11.5,
-                    &sec_col,
-                );
-                unsafe {
-                    body_lbl.setMaximumNumberOfLines(4);
-                    body_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
-                    if let Some(cell_obj) = body_lbl.cell() {
-                        cell_obj.setWraps(true);
-                        let _: () = msg_send![&cell_obj, setLineBreakMode: 4_usize];
-                    }
-                    cell.addSubview(&body_lbl);
-                }
-            }
-
-            let paste_hint = make_label(
-                mtm,
-                "Press Enter to paste",
-                NSRect::new(NSPoint::new(width - 148.0, 6.0), NSSize::new(140.0, 14.0)),
-                10.0,
-                &ter_col,
-            );
-            unsafe {
-                paste_hint.setAlignment(NSTextAlignment::Right);
-                paste_hint.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
-                cell.addSubview(&paste_hint);
+                badge_lbl.setHidden(true);
+                age_lbl.setHidden(true);
+                unsafe { img_preview.setImage(None) };
+                img_preview.setHidden(true);
+                body_lbl.setHidden(true);
+                paste_hint.setHidden(true);
             }
         }
 
@@ -1695,6 +1982,21 @@ impl BlipAppKitController {
         }
     }
 
+    fn schedule_deferred_purge(&self) {
+        let mut st = self.ivars().state.borrow_mut();
+        st.cancel_pending_purge();
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.15,
+                self,
+                sel!(deferredIdlePurge:),
+                None,
+                false,
+            )
+        };
+        st.pending_purge_timer = Some(timer);
+    }
+
     fn set_preferences_open(&self, open: bool) {
         self.cancel_shortcut_recording();
         let mtm = MainThreadMarker::from(self);
@@ -1702,7 +2004,7 @@ impl BlipAppKitController {
         if let Some(panel) = platform_pre.panel() {
             let _ = panel.makeFirstResponder(None);
         }
-        let (platform, (w, h), search_ptr) = {
+        let (platform, (w, h), search_ptr, needs_build, hotkey_display) = {
             let mut st = self.ivars().state.borrow_mut();
             if let Some(panel) = st.platform.panel() {
                 let size = panel.frame().size;
@@ -1713,20 +2015,56 @@ impl BlipAppKitController {
             st.show_preferences = open;
             st.clear_confirm_until = None;
             st.hovered_row = None;
+            if open {
+                st.cancel_pending_purge();
+            } else {
+                st.settings.teardown();
+            }
             st.apply_panel_min_size();
+            let needs_build = open && st.settings.prefs_scroll_ptr == 0;
+            let hotkey_display = if needs_build {
+                st.hotkey_rebinder
+                    .as_ref()
+                    .map(|r| format_hotkey_display(r.current_hotkey()))
+                    .unwrap_or_else(|| format_hotkey_display(default_hotkey()))
+            } else {
+                String::new()
+            };
             (
                 Arc::clone(&st.platform),
                 st.active_panel_size(),
                 st.search_field_ptr,
+                needs_build,
+                hotkey_display,
             )
         };
-        MacOsUiState::sync_view_mode_visibility_ui(&self.ivars().state, mtm);
         platform.reclamp_to_screen(w as f32, h as f32);
-        if !open && search_ptr != 0 {
-            let sf = unsafe { &*(search_ptr as *const NSTextField) };
+        if needs_build {
             if let Some(panel) = platform.panel() {
-                let _ = panel.makeFirstResponder(Some(sf));
+                if let Some(content_view) = panel.contentView() {
+                    let cv_size = content_view.bounds().size;
+                    let built = build_settings_ui(
+                        mtm,
+                        &content_view,
+                        self,
+                        cv_size.width,
+                        cv_size.height,
+                        HEADER_HEIGHT,
+                        &hotkey_display,
+                    );
+                    self.ivars().state.borrow_mut().settings = built;
+                }
             }
+        }
+        MacOsUiState::sync_view_mode_visibility_ui(&self.ivars().state, mtm);
+        if !open {
+            if search_ptr != 0 {
+                let sf = unsafe { &*(search_ptr as *const NSTextField) };
+                if let Some(panel) = platform.panel() {
+                    let _ = panel.makeFirstResponder(Some(sf));
+                }
+            }
+            self.schedule_deferred_purge();
         }
     }
 
@@ -1759,6 +2097,7 @@ impl BlipAppKitController {
         if should_show && !already_visible {
             let (platform, (w, h), search_ptr) = {
                 let mut st = self.ivars().state.borrow_mut();
+                st.cancel_pending_purge();
                 st.panel_visible = true;
                 st.show_preferences = false;
                 st.hovered_row = None;
@@ -1801,25 +2140,40 @@ impl BlipAppKitController {
     }
 
     fn hide_panel(&self, restore_focus: bool) {
-        let platform = {
+        let (platform, tv_ptr, had_prefs) = {
             let mut st = self.ivars().state.borrow_mut();
             let os_visible = st.platform.panel().is_some_and(|p| p.isVisible());
             if !st.panel_visible && !os_visible {
                 return;
             }
             if let Some(panel) = st.platform.panel() {
+                let _ = panel.makeFirstResponder(None);
                 let size = panel.frame().size;
                 if size.width >= MIN_PANEL_WIDTH && size.height >= MIN_PANEL_HEIGHT {
                     st.picker_size = (size.width, size.height);
                 }
             }
+            let had_prefs = st.show_preferences || st.settings.prefs_scroll_ptr != 0;
+            st.show_preferences = false;
+            st.settings.teardown();
             st.panel_visible = false;
             st.hovered_row = None;
             st.thumb_cache.clear();
+            st.picker.clear_for_idle();
             st.visibility.dismiss();
-            Arc::clone(&st.platform)
+            (Arc::clone(&st.platform), st.table_view_ptr, had_prefs)
         };
+        if had_prefs {
+            if let Some(mtm) = MainThreadMarker::new() {
+                MacOsUiState::sync_view_mode_visibility_ui(&self.ivars().state, mtm);
+            }
+        }
         let _ = platform.hide_and_restore_focus(restore_focus);
+        if tv_ptr != 0 {
+            let tv = unsafe { &*(tv_ptr as *const NSTableView) };
+            unsafe { tv.reloadData() };
+        }
+        self.schedule_deferred_purge();
     }
 
     fn on_search_changed(&self) {
@@ -2025,6 +2379,7 @@ impl BlipAppKitController {
                 st.panel_visible = false;
                 st.hovered_row = None;
                 st.thumb_cache.clear();
+                st.picker.clear_for_idle();
                 st.visibility.dismiss();
                 Some((
                     payload,
@@ -2033,6 +2388,7 @@ impl BlipAppKitController {
                     Arc::clone(&st.platform),
                     Arc::clone(&st.suppression),
                     Arc::clone(&st.paste_in_flight),
+                    st.table_view_ptr,
                 ))
             }
         };
@@ -2040,8 +2396,15 @@ impl BlipAppKitController {
             self.set_preferences_open(true);
             return;
         }
-        let Some((payload, image_bytes, paste_auto, platform, suppression, paste_in_flight)) =
-            action
+        let Some((
+            payload,
+            image_bytes,
+            paste_auto,
+            platform,
+            suppression,
+            paste_in_flight,
+            tv_ptr,
+        )) = action
         else {
             MacOsUiState::reload_table_ui(&self.ivars().state);
             return;
@@ -2050,7 +2413,11 @@ impl BlipAppKitController {
         if let Some(png_bytes) = image_bytes {
             suppression.suppress_bytes(&png_bytes);
             let _ = platform.hide_and_restore_focus(true);
-            unsafe {
+            if tv_ptr != 0 {
+                let tv = unsafe { &*(tv_ptr as *const NSTableView) };
+                unsafe { tv.reloadData() };
+            }
+            autoreleasepool(|_| unsafe {
                 let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
                 let next_count = pb.changeCount() + 1;
                 suppression.suppress_change_count(next_count);
@@ -2058,7 +2425,7 @@ impl BlipAppKitController {
                 let ns_data = objc2_foundation::NSData::with_bytes(&png_bytes);
                 pb.setData_forType(Some(&ns_data), ns_string!("public.png"));
                 suppression.suppress_change_count(pb.changeCount());
-            }
+            });
             if paste_auto && !paste_in_flight.swap(true, Ordering::AcqRel) {
                 struct NoopWriter;
                 impl ClipboardWriter for NoopWriter {
@@ -2078,6 +2445,7 @@ impl BlipAppKitController {
                     paste_in_flight.store(false, Ordering::Release);
                 });
             }
+            self.schedule_deferred_purge();
             return;
         }
         // Always write selected text to the OS clipboard and hide the panel even if
@@ -2085,29 +2453,30 @@ impl BlipAppKitController {
         suppression.suppress_text(&payload);
         let _ = ArboardClipboardWriter.write_text(&payload);
         let restored = platform.hide_and_restore_focus(true);
-        if !paste_auto || !restored {
-            return;
+        if tv_ptr != 0 {
+            let tv = unsafe { &*(tv_ptr as *const NSTableView) };
+            unsafe { tv.reloadData() };
         }
-        if paste_in_flight.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        struct NoopWriter;
-        impl ClipboardWriter for NoopWriter {
-            fn write_text(&self, _text: &str) -> Result<(), String> {
-                Ok(())
+        if paste_auto && restored && !paste_in_flight.swap(true, Ordering::AcqRel) {
+            struct NoopWriter;
+            impl ClipboardWriter for NoopWriter {
+                fn write_text(&self, _text: &str) -> Result<(), String> {
+                    Ok(())
+                }
             }
+            std::thread::spawn(move || {
+                let _ = crate::paste::run_stages_3_to_5(
+                    "",
+                    &NoopWriter,
+                    &crate::paste::OsModifierInspector,
+                    &crate::paste::EnigoKeyInjector,
+                    std::time::Duration::from_millis(200),
+                    std::time::Duration::from_millis(10),
+                );
+                paste_in_flight.store(false, Ordering::Release);
+            });
         }
-        std::thread::spawn(move || {
-            let _ = crate::paste::run_stages_3_to_5(
-                "",
-                &NoopWriter,
-                &crate::paste::OsModifierInspector,
-                &crate::paste::EnigoKeyInjector,
-                std::time::Duration::from_millis(200),
-                std::time::Duration::from_millis(10),
-            );
-            paste_in_flight.store(false, Ordering::Release);
-        });
+        self.schedule_deferred_purge();
     }
 
     fn open_pairing_pin(&self) {
@@ -2282,7 +2651,7 @@ pub fn build_native_appkit_ui(
         .flatten()
         .and_then(|s| parse_hotkey(&s).ok())
         .unwrap_or_else(default_hotkey);
-    let hotkey_display = format_hotkey_display(hotkey);
+    let _hotkey_display = format_hotkey_display(hotkey);
 
     platform.apply_glass_theme(&glass_theme);
 
@@ -2291,31 +2660,7 @@ pub fn build_native_appkit_ui(
     picker.set_search_mode(config.search_mode);
     let _ = picker.load_from_store(&store, "");
 
-    let placeholder_refs = SettingsRefs {
-        header_back_btn_ptr: 0,
-        prefs_title_ptr: 0,
-        tab_bar_ptr: 0,
-        tab_sep_ptr: 0,
-        tab_btn_ptrs: [0; 4],
-        prefs_scroll_ptr: 0,
-        tab_views: [0; 4],
-        launch_switch_ptr: 0,
-        paste_auto_switch_ptr: 0,
-        limit_popup_ptr: 0,
-        theme_popup_ptr: 0,
-        accordion_switch_ptr: 0,
-        lan_sync_switch_ptr: 0,
-        lan_status_pill_ptr: 0,
-        device_name_field_ptr: 0,
-        pair_code_lbl_ptr: 0,
-        join_code_field_ptr: 0,
-        peers_stack_ptr: 0,
-        storage_summary_lbl_ptr: 0,
-        access_status_lbl_ptr: 0,
-        access_open_btn_ptr: 0,
-        clear_all_btn_ptr: 0,
-        shortcut_btn_ptr: 0,
-    };
+    let placeholder_refs = SettingsRefs::empty();
 
     let state = Rc::new(RefCell::new(MacOsUiState {
         store,
@@ -2355,6 +2700,7 @@ pub fn build_native_appkit_ui(
         footer_sep_ptr: 0,
         pair_btn_ptr: 0,
         thumb_cache: Vec::new(),
+        pending_purge_timer: None,
         settings: placeholder_refs,
         paired_peer_ids: Vec::new(),
         controller_ptr: 0,
@@ -2684,16 +3030,6 @@ pub fn build_native_appkit_ui(
         content_view.addSubview(&pair_btn);
     }
 
-    let settings = build_settings_ui(
-        mtm,
-        &content_view,
-        &controller,
-        DEFAULT_PANEL_WIDTH,
-        DEFAULT_PANEL_HEIGHT,
-        HEADER_HEIGHT,
-        &hotkey_display,
-    );
-
     {
         let mut st = state.borrow_mut();
         st.brand_icon_ptr = Retained::into_raw(brand_icon) as usize;
@@ -2709,7 +3045,6 @@ pub fn build_native_appkit_ui(
         st.empty_label_ptr = Retained::into_raw(empty_lbl) as usize;
         st.footer_sep_ptr = Retained::into_raw(bot_sep) as usize;
         st.pair_btn_ptr = Retained::into_raw(pair_btn) as usize;
-        st.settings = settings;
     }
     MacOsUiState::reload_table_ui(&state);
 
