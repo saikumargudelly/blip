@@ -19,7 +19,7 @@
 
 ## Why Blip?
 
-- **Sub-40 MB Idle RAM:** Built in pure Rust with `egui` (`glow` backend) and native OS compositors—typically sits around **~8.5 MB** idle RSS on macOS. Zero Electron, zero Tauri, zero webviews.
+- **Sub-40 MB Footprint:** Built in pure Rust with native AppKit (`NSPanel` + `NSTableView` cell pooling) on macOS and `egui` (`glow`) on Windows—~**24 MB** idle physical footprint on macOS (~3.3 MB binary). Dismissing the popover tears down transient state and reclaims freed heap pages (`malloc_zone_pressure_relief` / `HeapCompact`) ~150 ms later. Zero Electron, zero Tauri, zero webviews.
 - **Liquid Glass UI:** Native `NSVisualEffectView` on macOS and DWM Acrylic on Windows, with a compact vertical popover and smooth hover-triggered accordion previews.
 - **100% Keyboard-Driven:** Summon from anywhere, fuzzy-search with `nucleo-matcher`, and paste directly into the active app without touching your mouse.
 - **Smart Content Badges:** Automatic detection for **Hex Colors** (with live color swatches), **URLs**, **JSON**, and **Multiline** snippets.
