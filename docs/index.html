@@ -3,217 +3,413 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Blip — Lightweight Clipboard Manager &amp; LAN Sync</title>
+  <title>Blip — A fast, private clipboard manager for Mac and Windows</title>
+  <meta name="description" content="Blip is a native, keyboard-driven clipboard manager for macOS and Windows with image support and encrypted, zero-cloud sync between your own devices on the same Wi-Fi." />
+  <link rel="icon" type="image/svg+xml" href="blip-icon.svg" />
+  <meta property="og:title" content="Blip — Clipboard manager for Mac and Windows" />
+  <meta property="og:description" content="Native, keyboard-driven, private. Sync your clipboard across your own devices over your local network — no cloud, no account." />
+  <meta property="og:type" content="website" />
   <style>
     :root {
-      --bg: #0b0d12;
-      --surface: rgba(255, 255, 255, 0.05);
-      --border: rgba(255, 255, 255, 0.12);
-      --text: #f3f5f8;
-      --muted: #9aa3b2;
-      --accent: #5b8cff;
-      --accent-hover: #749eff;
+      --bg: #08090d;
+      --bg-soft: #0e1016;
+      --surface: rgba(255, 255, 255, 0.04);
+      --surface-2: rgba(255, 255, 255, 0.07);
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #f4f5f8;
+      --muted: #9ba1b0;
+      --faint: #6b7280;
+      --accent: #7c6cf6;
+      --accent-2: #a78bfa;
+      --ok: #4ade80;
+      --radius: 16px;
+      --maxw: 1080px;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: radial-gradient(circle at top center, #182032 0%, var(--bg) 55%);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Roboto, sans-serif;
+      background: var(--bg);
       color: var(--text);
       line-height: 1.6;
-      min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
     }
-    .container { max-width: 960px; margin: 0 auto; padding: 0 24px; }
-    header {
-      padding: 72px 0 48px;
-      text-align: center;
+    a { color: inherit; text-decoration: none; }
+    code, kbd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
-    .badge {
-      display: inline-block;
-      padding: 4px 12px;
-      border-radius: 999px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      color: var(--muted);
-      font-size: 13px;
-      margin-bottom: 18px;
+    .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 24px; }
+
+    /* Nav */
+    nav {
+      position: sticky; top: 0; z-index: 20;
+      background: rgba(8, 9, 13, 0.78);
+      backdrop-filter: saturate(160%) blur(14px);
+      -webkit-backdrop-filter: saturate(160%) blur(14px);
+      border-bottom: 1px solid var(--border);
     }
-    h1 {
-      font-size: clamp(2.4rem, 5vw, 3.6rem);
-      font-weight: 700;
-      letter-spacing: -0.03em;
-      margin-bottom: 14px;
-    }
-    .subtitle {
-      font-size: 1.15rem;
-      color: var(--muted);
-      max-width: 620px;
-      margin: 0 auto 32px;
-    }
-    .cta-group {
-      display: flex;
-      gap: 14px;
-      justify-content: center;
-      flex-wrap: wrap;
-    }
+    .nav-in { display: flex; align-items: center; justify-content: space-between; height: 60px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; letter-spacing: -0.01em; }
+    .brand img { width: 26px; height: 26px; border-radius: 7px; }
+    .nav-links { display: flex; align-items: center; gap: 26px; font-size: 0.92rem; color: var(--muted); }
+    .nav-links a:hover { color: var(--text); }
     .btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 12px 24px;
-      border-radius: 10px;
-      font-weight: 600;
-      text-decoration: none;
-      transition: transform 0.15s ease, background 0.15s ease;
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 11px 20px; border-radius: 10px; font-weight: 600; font-size: 0.95rem;
+      transition: transform .15s ease, background .15s ease, border-color .15s ease;
     }
     .btn:hover { transform: translateY(-1px); }
-    .btn-primary { background: var(--accent); color: #fff; }
-    .btn-primary:hover { background: var(--accent-hover); }
-    .btn-secondary {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      color: var(--text);
+    .btn-primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff; }
+    .btn-ghost { border: 1px solid var(--border); background: var(--surface); color: var(--text); }
+    .btn-ghost:hover { border-color: rgba(255,255,255,0.2); }
+    .btn-sm { padding: 8px 14px; font-size: 0.86rem; }
+
+    /* Hero */
+    .hero { padding: 88px 0 40px; text-align: center; position: relative; overflow: hidden; }
+    .hero::before {
+      content: ""; position: absolute; inset: -200px 0 auto 0; height: 520px; z-index: -1;
+      background: radial-gradient(ellipse at 50% 0%, rgba(124,108,246,0.28), transparent 62%);
     }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 18px;
-      margin: 40px 0 56px;
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-size: 0.82rem; color: var(--muted);
+      border: 1px solid var(--border); background: var(--surface);
+      padding: 5px 12px; border-radius: 999px; margin-bottom: 22px;
     }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 22px;
-      backdrop-filter: blur(12px);
+    .eyebrow i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; }
+    h1 {
+      font-size: clamp(2.4rem, 6vw, 4rem); line-height: 1.07;
+      letter-spacing: -0.035em; font-weight: 750; max-width: 800px; margin: 0 auto 20px;
     }
-    .card h3 { font-size: 1.05rem; margin-bottom: 8px; }
-    .card p { color: var(--muted); font-size: 0.94rem; }
-    section { margin-bottom: 56px; }
-    h2 {
-      font-size: 1.5rem;
-      margin-bottom: 18px;
-      letter-spacing: -0.02em;
+    h1 span { background: linear-gradient(135deg, #c4b8ff, var(--accent-2) 45%, #8b7cf8); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .lede { max-width: 620px; margin: 0 auto 32px; color: var(--muted); font-size: 1.13rem; }
+    .cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+    .fine { margin-top: 16px; font-size: 0.84rem; color: var(--faint); }
+
+    /* App mock */
+    .stage { margin: 56px auto 0; display: flex; justify-content: center; }
+    .panel {
+      width: 340px; border-radius: 14px; text-align: left;
+      background: linear-gradient(180deg, rgba(40,42,54,0.92), rgba(24,25,33,0.94));
+      border: 1px solid rgba(255,255,255,0.12);
+      box-shadow: 0 40px 90px -20px rgba(0,0,0,0.7), 0 0 0 1px rgba(0,0,0,0.4), 0 0 80px -30px rgba(124,108,246,0.5);
+      overflow: hidden; font-size: 13px;
     }
-    pre {
-      background: rgba(0, 0, 0, 0.45);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px 18px;
-      overflow-x: auto;
-      font-size: 0.9rem;
-      color: #d6e2ff;
-      margin-top: 10px;
+    .p-head { display: flex; align-items: center; gap: 8px; padding: 11px 14px; border-bottom: 1px solid var(--border); color: var(--muted); }
+    .p-head b { color: #cfd2dc; font-size: 13px; }
+    .p-head .sep { width: 1px; height: 14px; background: var(--border); }
+    .p-head .ph { flex: 1; color: var(--faint); }
+    .row { display: flex; align-items: center; gap: 10px; padding: 0 14px; height: 30px; color: #e8eaf0; margin: 0 4px; border-radius: 7px; }
+    .row.sel { background: rgba(255,255,255,0.08); }
+    .row .t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .row .k { color: var(--faint); font-size: 11.5px; }
+    .row .tag { color: var(--faint); font-size: 10.5px; }
+    .thumb { width: 20px; height: 20px; border-radius: 4px; background: linear-gradient(135deg, #3b3f66, #8b7cf8); flex: none; }
+    .sw { width: 10px; height: 10px; border-radius: 3px; background: #7c6cf6; flex: none; }
+    .p-foot { display: flex; justify-content: space-between; padding: 9px 14px; border-top: 1px solid var(--border); margin-top: 6px; color: var(--faint); font-size: 11.5px; }
+    .p-foot .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
+
+    /* Sections */
+    section { padding: 88px 0; }
+    section.alt { background: var(--bg-soft); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+    .kicker { color: var(--accent-2); font-weight: 600; font-size: 0.85rem; letter-spacing: 0.06em; text-transform: uppercase; margin-bottom: 10px; }
+    h2 { font-size: clamp(1.7rem, 3.6vw, 2.4rem); letter-spacing: -0.025em; line-height: 1.15; margin-bottom: 14px; }
+    .sub { color: var(--muted); max-width: 620px; font-size: 1.04rem; margin-bottom: 44px; }
+    .center { text-align: center; }
+    .center .sub { margin-left: auto; margin-right: auto; }
+
+    .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .feature {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 26px; transition: border-color .2s ease, background .2s ease;
     }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow: hidden;
+    .feature:hover { border-color: rgba(167,139,250,0.35); background: var(--surface-2); }
+    .ico {
+      width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; margin-bottom: 16px;
+      background: rgba(124,108,246,0.14); color: var(--accent-2);
     }
-    th, td {
-      text-align: left;
-      padding: 12px 16px;
-      border-bottom: 1px solid var(--border);
-      font-size: 0.94rem;
+    .ico svg { width: 20px; height: 20px; }
+    .feature h3 { font-size: 1.05rem; margin-bottom: 6px; letter-spacing: -0.01em; }
+    .feature p { color: var(--muted); font-size: 0.93rem; }
+
+    .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; counter-reset: s; }
+    .step { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 26px; position: relative; }
+    .step::before {
+      counter-increment: s; content: counter(s);
+      display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff; font-weight: 700; font-size: 0.9rem; margin-bottom: 14px;
     }
-    th { color: var(--muted); font-weight: 600; }
+    .step h3 { font-size: 1.02rem; margin-bottom: 6px; }
+    .step p { color: var(--muted); font-size: 0.93rem; }
+
+    .split { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; align-items: center; }
+    .checks { list-style: none; display: grid; gap: 14px; }
+    .checks li { display: flex; gap: 12px; color: #d7dae3; font-size: 0.97rem; }
+    .checks li::before { content: ""; flex: none; margin-top: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+    .checks strong { color: var(--text); }
+    .callout { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 28px; }
+    .callout h3 { margin-bottom: 8px; font-size: 1.05rem; }
+    .callout p { color: var(--muted); font-size: 0.94rem; }
+    .callout p + p { margin-top: 10px; }
+
+    table { width: 100%; border-collapse: collapse; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
+    th, td { text-align: left; padding: 14px 18px; border-bottom: 1px solid var(--border); font-size: 0.93rem; }
+    th { color: var(--faint); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; }
     tr:last-child td { border-bottom: none; }
-    code {
-      background: rgba(255, 255, 255, 0.08);
-      padding: 2px 6px;
-      border-radius: 5px;
-      font-size: 0.88em;
+    kbd {
+      background: rgba(255,255,255,0.08); border: 1px solid var(--border); border-bottom-width: 2px;
+      padding: 2px 8px; border-radius: 6px; font-size: 0.84rem; color: #e6e8ef;
     }
-    footer {
-      text-align: center;
-      padding: 32px 0 48px;
-      color: var(--muted);
-      font-size: 0.9rem;
-      border-top: 1px solid var(--border);
+
+    .dl { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .dl-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 28px; display: flex; flex-direction: column; }
+    .dl-card h3 { font-size: 1.15rem; margin-bottom: 4px; }
+    .dl-card .req { color: var(--faint); font-size: 0.86rem; margin-bottom: 18px; }
+    .dl-card ol { color: var(--muted); font-size: 0.92rem; padding-left: 20px; margin: 18px 0 22px; display: grid; gap: 8px; }
+    .dl-card pre {
+      background: rgba(0,0,0,0.4); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; margin-top: 6px; font-size: 0.82rem; color: #d8dcff; overflow-x: auto;
     }
-    footer a { color: var(--text); text-decoration: none; }
+    .dl-card .btn { margin-top: auto; }
+
+    .faq { max-width: 760px; margin: 0 auto; display: grid; gap: 10px; }
+    details { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 0 20px; }
+    summary { cursor: pointer; list-style: none; padding: 17px 0; font-weight: 600; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+    summary::-webkit-details-marker { display: none; }
+    summary::after { content: "+"; color: var(--faint); font-size: 1.3rem; line-height: 1; }
+    details[open] summary::after { content: "–"; }
+    details p { color: var(--muted); font-size: 0.94rem; padding: 0 0 18px; }
+
+    .cta-band { text-align: center; padding: 80px 0; }
+    footer { border-top: 1px solid var(--border); padding: 36px 0 48px; color: var(--faint); font-size: 0.88rem; }
+    .foot { display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; align-items: center; }
+    .foot a { color: var(--muted); margin-left: 20px; }
+    .foot a:hover { color: var(--text); }
+
+    @media (max-width: 860px) {
+      .features, .steps { grid-template-columns: 1fr; }
+      .split, .dl { grid-template-columns: 1fr; }
+      .nav-links a:not(.btn) { display: none; }
+      section { padding: 64px 0; }
+    }
   </style>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div class="badge">Open Source · Rust · &lt; 40 MB Idle RAM</div>
-      <h1>Blip</h1>
-      <p class="subtitle">
-        An ultra-lightweight, keyboard-driven clipboard manager with native Liquid Glass UI and encrypted zero-cloud LAN sync for macOS &amp; Windows.
+  <nav>
+    <div class="wrap nav-in">
+      <a class="brand" href="#top"><img src="blip-icon.svg" alt="" />Blip</a>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#sync">Sync</a>
+        <a href="#privacy">Privacy</a>
+        <a href="#shortcuts">Shortcuts</a>
+        <a href="#faq">FAQ</a>
+        <a class="btn btn-primary btn-sm" href="#download">Download</a>
+      </div>
+    </div>
+  </nav>
+
+  <header class="hero" id="top">
+    <div class="wrap">
+      <div class="eyebrow"><i></i> Free &amp; open source · macOS and Windows</div>
+      <h1>Your clipboard, <span>instantly at hand.</span></h1>
+      <p class="lede">
+        Blip is a fast, native clipboard manager. Press a shortcut, find anything you copied, and paste it —
+        without touching the mouse. Sync across your own Macs and PCs over your local network, with no cloud and no account.
       </p>
-      <div class="cta-group">
-        <a class="btn btn-primary" href="https://github.com/saikumargudelly/blip/releases">Download Latest Release</a>
-        <a class="btn btn-secondary" href="https://github.com/saikumargudelly/blip">View on GitHub</a>
+      <div class="cta">
+        <a class="btn btn-primary" href="#download">Download Blip</a>
+        <a class="btn btn-ghost" href="https://github.com/saikumargudelly/blip">View on GitHub</a>
       </div>
-    </header>
+      <p class="fine">Apple Silicon Macs and 64-bit Windows · MIT licensed</p>
 
-    <div class="grid">
-      <div class="card">
-        <h3>Sub-40 MB Footprint</h3>
-        <p>Native macOS AppKit (<code>NSPanel</code> + <code>NSTableView</code>) and Windows <code>egui</code> (<code>glow</code>)—no Electron, no Tauri, no webviews.</p>
-      </div>
-      <div class="card">
-        <h3>Image Clipping</h3>
-        <p>Captures screenshots and copied images with 200 px thumbnails, a 20-item bounded cache, 5 MiB per-image cap, and 100 MiB SQLite budget (macOS).</p>
-      </div>
-      <div class="card">
-        <h3>Zero-Config 1-Tap LAN Sync</h3>
-        <p>Automatic mDNS + UDP beacon discovery with 1-tap pairing and encrypted <code>Noise_XX</code> + <code>ed25519</code> sync—zero cloud.</p>
-      </div>
-      <div class="card">
-        <h3>Custom Global Shortcut</h3>
-        <p>Click-to-record <code>⌘ + key</code> shortcut in Preferences (default <code>⌘⌥V</code> / <code>Ctrl+Alt+V</code>) with instant live rebinding.</p>
-      </div>
-      <div class="card">
-        <h3>Liquid Glass &amp; Accordion</h3>
-        <p>Native macOS vibrancy and Windows Acrylic with 0.18s hover-expanded previews, hex color swatches, and <code>URL</code>/<code>JSON</code>/<code>Multiline</code> badges.</p>
-      </div>
-      <div class="card">
-        <h3>Privacy-First</h3>
-        <p>Automatically ignores password manager concealed/transient items, stores everything locally in SQLite WAL, and supports instant Clear All.</p>
+      <div class="stage" aria-label="Illustration of the Blip clipboard panel">
+        <div class="panel">
+          <div class="p-head">
+            <b>Blip</b><span class="sep"></span><span class="ph">Search clipboard history…</span>
+          </div>
+          <div class="row sel"><span class="thumb"></span><span class="t">Image · 1920×1080 PNG</span><span class="k">⌘1</span></div>
+          <div class="row"><span class="t">https://github.com/saikumargudelly/blip</span><span class="tag">URL</span><span class="k">⌘2</span></div>
+          <div class="row"><span class="sw"></span><span class="t">#7C6CF6</span><span class="k">⌘3</span></div>
+          <div class="row"><span class="t">{"name": "blip", "sync": "lan"}</span><span class="tag">JSON</span><span class="k">⌘4</span></div>
+          <div class="row"><span class="t">Meeting notes: ship the release on Friday…</span><span class="tag">Multiline</span><span class="k">⌘5</span></div>
+          <div class="p-foot"><span><i class="dot"></i>1 Peer Nearby</span><span>Pair Device</span></div>
+        </div>
       </div>
     </div>
+  </header>
+
+  <section id="features">
+    <div class="wrap">
+      <div class="center">
+        <div class="kicker">Features</div>
+        <h2>Everything you copy, one shortcut away.</h2>
+        <p class="sub">Designed to disappear until you need it, then get out of your way just as quickly.</p>
       </div>
-      <div class="card">
-        <h3>Encrypted LAN Sync</h3>
-        <p>Zero-cloud peer discovery via mDNS, 6-digit SPAKE2 PIN pairing, and Noise_XX encrypted TCP streams.</p>
-      </div>
-      <div class="card">
-        <h3>Password Manager Safe</h3>
-        <p>Automatically skips concealed/transient entries from 1Password and system password managers.</p>
+      <div class="features">
+        <div class="feature">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h.01M11 9h6M7 13h10"/></svg></div>
+          <h3>Keyboard first</h3>
+          <p>Summon with a global shortcut, search as you type, move with the arrow keys, and paste with Enter. Jump straight to any of the first nine items with ⌘1–⌘9.</p>
+        </div>
+        <div class="feature">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></div>
+          <h3>Text and images</h3>
+          <p>Screenshots and copied images are kept alongside text, with thumbnails in the list. Per-image and total storage caps keep your history from growing out of control. Image history is available on macOS.</p>
+        </div>
+        <div class="feature">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01"/></svg></div>
+          <h3>Sync over your network</h3>
+          <p>Nearby devices appear automatically. Pair with a single tap and your text clips follow you between Mac and Windows over an encrypted local connection.</p>
+        </div>
+        <div class="feature">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 7v6c0 5 3.8 8.5 9 9 5.2-.5 9-4 9-9V7z"/><path d="m9 12 2 2 4-4"/></svg></div>
+          <h3>Private by design</h3>
+          <p>Everything stays on your devices. Blip skips items that password managers mark as concealed or transient, and you can clear your entire history in one click.</p>
+        </div>
+        <div class="feature">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg></div>
+          <h3>Smart previews</h3>
+          <p>Hover a clip to expand it in place. Links, JSON and multi-line snippets are labelled, and hex colors show a live swatch so you can tell items apart at a glance.</p>
+        </div>
+        <div class="feature">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></div>
+          <h3>Make it yours</h3>
+          <p>Record your own global shortcut, choose fuzzy, exact or starts-with search, set how many items to keep, and decide whether Enter pastes automatically.</p>
+        </div>
       </div>
     </div>
+  </section>
 
-    <section>
-      <h2>Quick Shortcuts</h2>
+  <section class="alt" id="sync">
+    <div class="wrap">
+      <div class="center">
+        <div class="kicker">LAN sync</div>
+        <h2>Pair once. Copy anywhere.</h2>
+        <p class="sub">No sign-up, no server, no subscription. Your devices talk directly to each other on the same Wi-Fi.</p>
+      </div>
+      <div class="steps">
+        <div class="step"><h3>Open Blip on both devices</h3><p>Make sure they're on the same network. Nearby devices are discovered automatically and the footer shows “1 Peer Nearby”.</p></div>
+        <div class="step"><h3>Tap Pair Device</h3><p>Choose <em>Pair Device</em> in the footer of Blip on either machine. The two devices exchange keys and trust each other.</p></div>
+        <div class="step"><h3>Just copy and paste</h3><p>New text you copy on one device appears in the other's history within moments, ready to paste.</p></div>
+      </div>
+      <p class="fine center" style="margin-top:22px">Sync carries text clips. Image clips stay on the device that captured them. On first launch, macOS asks for permission to use the local network — allow it so devices can find each other.</p>
+    </div>
+  </section>
+
+  <section id="privacy">
+    <div class="wrap split">
+      <div>
+        <div class="kicker">Privacy &amp; security</div>
+        <h2>Your clipboard is yours.</h2>
+        <p class="sub" style="margin-bottom:28px">Clipboards hold passwords, tokens and private messages. Blip is built so none of that ever leaves your control.</p>
+        <ul class="checks">
+          <li><span><strong>No cloud, no account.</strong> History is stored locally in a SQLite database on your device.</span></li>
+          <li><span><strong>Encrypted device-to-device sync.</strong> Pairing uses SPAKE2 and traffic is protected with Noise_XX, with Ed25519 device keys.</span></li>
+          <li><span><strong>Respects password managers.</strong> Items flagged as concealed, transient or auto-generated are never saved.</span></li>
+          <li><span><strong>You stay in control.</strong> Delete a single item or clear everything from the header or Preferences.</span></li>
+        </ul>
+      </div>
+      <div class="callout">
+        <h3>Open source and auditable</h3>
+        <p>Blip is written in Rust and released under the MIT license. Read the code, build it yourself, or open an issue — everything happens in the open on GitHub.</p>
+        <p>Native interfaces on each platform: AppKit on macOS and egui on Windows. No Electron and no embedded web view.</p>
+        <p style="margin-top:18px"><a class="btn btn-ghost btn-sm" href="https://github.com/saikumargudelly/blip">Browse the source</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="alt" id="shortcuts">
+    <div class="wrap">
+      <div class="center">
+        <div class="kicker">Shortcuts</div>
+        <h2>Learn five keys. Never reach for the mouse.</h2>
+        <p class="sub">The summon shortcut can be changed in Preferences on macOS.</p>
+      </div>
       <table>
-        <thead>
-          <tr><th>Action</th><th>macOS</th><th>Windows</th></tr>
-        </thead>
+        <thead><tr><th>Action</th><th>macOS</th><th>Windows</th></tr></thead>
         <tbody>
-          <tr><td>Summon / Hide Blip</td><td><code>Cmd + Option + V</code></td><td><code>Ctrl + Alt + V</code></td></tr>
-          <tr><td>Paste Selected Item</td><td><code>Enter</code></td><td><code>Enter</code></td></tr>
-          <tr><td>Quick-Paste 1–9</td><td><code>Cmd + 1..9</code></td><td><code>Ctrl + 1..9</code></td></tr>
-          <tr><td>Delete Item</td><td><code>Cmd + Backspace</code></td><td><code>Ctrl + Delete</code></td></tr>
-          <tr><td>Preferences</td><td><code>Cmd + ,</code></td><td><code>Ctrl + ,</code></td></tr>
+          <tr><td>Show or hide Blip</td><td><kbd>⌘</kbd> <kbd>⌥</kbd> <kbd>V</kbd></td><td><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>V</kbd></td></tr>
+          <tr><td>Paste the selected item</td><td><kbd>Enter</kbd></td><td><kbd>Enter</kbd></td></tr>
+          <tr><td>Paste item 1–9 directly</td><td><kbd>⌘</kbd> <kbd>1</kbd>–<kbd>9</kbd></td><td><kbd>Ctrl</kbd> <kbd>1</kbd>–<kbd>9</kbd></td></tr>
+          <tr><td>Move selection</td><td><kbd>↑</kbd> <kbd>↓</kbd></td><td><kbd>↑</kbd> <kbd>↓</kbd></td></tr>
+          <tr><td>Delete the selected item</td><td><kbd>⌥</kbd> <kbd>⌫</kbd></td><td><kbd>Ctrl</kbd> <kbd>Delete</kbd></td></tr>
+          <tr><td>Open Preferences</td><td><kbd>⌘</kbd> <kbd>,</kbd></td><td><kbd>Ctrl</kbd> <kbd>,</kbd></td></tr>
         </tbody>
       </table>
-    </section>
+    </div>
+  </section>
 
-    <section>
-      <h2>macOS First-Launch Note</h2>
-      <p style="color: var(--muted);">
-        Because Blip is an independent open-source build without a paid Apple Developer ID, clear the macOS quarantine attribute after moving <code>Blip.app</code> to Applications:
-      </p>
-      <pre>xattr -dr com.apple.quarantine /Applications/Blip.app</pre>
-    </section>
+  <section id="download">
+    <div class="wrap">
+      <div class="center">
+        <div class="kicker">Download</div>
+        <h2>Get Blip</h2>
+        <p class="sub">Free to use. Always grab the newest build from GitHub Releases.</p>
+      </div>
+      <div class="dl">
+        <div class="dl-card">
+          <h3>macOS</h3>
+          <div class="req">Apple Silicon (M-series) Macs</div>
+          <ol>
+            <li>Download <code>Blip-macos-aarch64.dmg</code> and drag Blip to Applications.</li>
+            <li>Blip is not notarized by Apple. On first launch, if macOS blocks it, run:
+              <pre>xattr -dr com.apple.quarantine /Applications/Blip.app</pre>
+              or open <em>System Settings → Privacy &amp; Security → Open Anyway</em>.</li>
+            <li>Grant <strong>Accessibility</strong> access when prompted so Blip can paste for you.</li>
+          </ol>
+          <a class="btn btn-primary" href="https://github.com/saikumargudelly/blip/releases/latest">Download for macOS</a>
+        </div>
+        <div class="dl-card">
+          <h3>Windows</h3>
+          <div class="req">64-bit Windows</div>
+          <ol>
+            <li>Download <code>blip.exe</code> — it's a single portable file, no installer.</li>
+            <li>If SmartScreen appears, choose <em>More info → Run anyway</em>. Blip is unsigned.</li>
+            <li>Press <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>V</kbd> to open it. To sync with a Mac, allow <code>blip.exe</code> on private networks if Windows Firewall asks.</li>
+          </ol>
+          <a class="btn btn-primary" href="https://github.com/saikumargudelly/blip/releases/latest">Download for Windows</a>
+        </div>
+      </div>
+      <p class="fine center" style="margin-top:20px">Verify downloads with the <code>.sha256</code> files published next to each release asset.</p>
+    </div>
+  </section>
 
-    <footer>
-      MIT License · <a href="https://github.com/saikumargudelly/blip">github.com/saikumargudelly/blip</a>
-    </footer>
+  <section class="alt" id="faq">
+    <div class="wrap">
+      <div class="center">
+        <div class="kicker">FAQ</div>
+        <h2>Questions, answered.</h2>
+      </div>
+      <div class="faq">
+        <details><summary>Is Blip really free?</summary><p>Yes. Blip is free and open source under the MIT license. There are no accounts, subscriptions or telemetry.</p></details>
+        <details><summary>Does my clipboard ever leave my devices?</summary><p>No. History is stored locally. When you pair devices, clips travel directly between them over your local network, encrypted end to end. There is no Blip server.</p></details>
+        <details><summary>Why does macOS say Blip can't be opened?</summary><p>The macOS build is ad-hoc signed rather than notarized by Apple. Use the one-line <code>xattr</code> command in the download section, or choose Open Anyway in Privacy &amp; Security.</p></details>
+        <details><summary>Why does Blip need Accessibility permission on macOS?</summary><p>To paste for you, Blip sends a ⌘V keystroke to the app you were using. macOS requires Accessibility access for that. Without it, Blip can still copy the item to your clipboard.</p></details>
+        <details><summary>My devices don't see each other. What should I check?</summary><p>Confirm both are on the same Wi-Fi network and that sync is enabled in Preferences → LAN Sync. Allow the local network prompt on macOS, and allow <code>blip.exe</code> through Windows Firewall on private networks. Some guest or corporate networks block device-to-device traffic.</p></details>
+        <details><summary>Does image history work on Windows?</summary><p>Not yet. Image clipping is currently available on macOS; Windows keeps text history.</p></details>
+        <details><summary>Does Blip sync images between devices?</summary><p>Not at this time. LAN sync carries text clips; images stay on the device that captured them.</p></details>
+      </div>
+    </div>
+  </section>
+
+  <div class="cta-band">
+    <div class="wrap">
+      <h2>Stop re-copying. Start pasting.</h2>
+      <p class="sub" style="margin:0 auto 26px">Download Blip and make your clipboard work for you.</p>
+      <a class="btn btn-primary" href="#download">Download Blip</a>
+    </div>
   </div>
+
+  <footer>
+    <div class="wrap foot">
+      <span>© Blip · Released under the MIT License</span>
+      <span>
+        <a href="https://github.com/saikumargudelly/blip">GitHub</a>
+        <a href="https://github.com/saikumargudelly/blip/releases">Releases</a>
+        <a href="https://github.com/saikumargudelly/blip/issues">Report an issue</a>
+      </span>
+    </div>
+  </footer>
 </body>
 </html>
