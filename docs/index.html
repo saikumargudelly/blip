@@ -744,7 +744,7 @@
             <a class="btn btn-outline" href="https://github.com/saikumargudelly/blip">Source on GitHub</a>
           </div>
           <div class="spec-strip">
-            <span><strong>macOS:</strong> AppKit NSPanel</span>
+            <span><strong>macOS:</strong> AppKit NSPanel (~24 MB)</span>
             <span><strong>Windows:</strong> egui + glow</span>
             <span><strong>Storage:</strong> Local SQLite WAL</span>
             <span><strong>Sync:</strong> SPAKE2 + Noise_XX</span>
@@ -805,6 +805,7 @@
             </p>
             <div class="kv-list">
               <div class="kv-row"><span>macOS UI</span><span>AppKit NSPanel + NSTableView + NSStatusItem</span></div>
+              <div class="kv-row"><span>macOS Footprint</span><span>&lt; 40 MB physical (~24 MB measured)</span></div>
               <div class="kv-row"><span>Windows UI</span><span>eframe 0.29 (glow) + DWM Acrylic</span></div>
               <div class="kv-row"><span>Search Engine</span><span>nucleo-matcher (Fuzzy / Exact / Starts with)</span></div>
             </div>
@@ -1032,7 +1033,7 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
           meta: "JSON",
           age: "9m ago",
           tag: "JSON",
-          peer: "KRISHN-500",
+          peer: "WIN-PC",
           body: '{\n  "service": "blip",\n  "encryption": "Noise_XX"\n}'
         },
         {
@@ -1189,7 +1190,7 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
       pairBtn.addEventListener("click", function () {
         pairing = !pairing;
         statusEl.innerHTML = pairing
-          ? '<i class="blip-dot"></i>Paired (KRISHN-500)'
+          ? '<i class="blip-dot"></i>Paired (WIN-PC)'
           : '<i class="blip-dot"></i>1 Peer Nearby';
         pairBtn.textContent = pairing ? "Connected" : "Pair Device";
       });
