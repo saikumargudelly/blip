@@ -316,9 +316,15 @@ impl BlipApp {
         if self.config.paste_automatically {
             if self.dismiss_from_ui(expected_generation, true) {
                 (self.paste_launcher)(payload, Arc::clone(&self.paste_in_flight));
+            } else if !cfg!(test) {
+                // Ensure the selected item is on the OS clipboard for manual Ctrl+V
+                // even if foreground restoration failed or timed out.
+                let _ = ArboardClipboardWriter.write_text(&payload);
             }
         } else {
-            let _ = ArboardClipboardWriter.write_text(&payload);
+            if !cfg!(test) {
+                let _ = ArboardClipboardWriter.write_text(&payload);
+            }
             self.dismiss_from_ui(expected_generation, true);
         }
     }
@@ -1044,7 +1050,14 @@ impl BlipApp {
                                     }
                                 }
 
-                                if resp.clicked() {
+                                let body_clicked = is_hovered
+                                    && ui.ctx().input(|i| {
+                                        i.pointer.primary_clicked()
+                                            && i.pointer
+                                                .interact_pos()
+                                                .is_some_and(|p| row_rect.contains(p))
+                                    });
+                                if resp.clicked() || body_clicked {
                                     clicked_payload = Some(entry.content.clone());
                                 }
                                 if is_selected && (up || down) {
@@ -2307,6 +2320,62 @@ mod tests {
 
         assert!(!visibility.is_visible());
         assert!(pasted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn clicking_row_dismisses_and_triggers_paste() {
+        let visibility = Arc::new(VisibilityState::new());
+        let sink = Arc::new(RecordingSink::default());
+        let platform = Arc::new(RecordingPlatformWindow::default());
+        let store = ClipboardStore::open_in_memory().unwrap();
+        store
+            .insert_entry("click-target", 100, EntryOrigin::Local)
+            .unwrap();
+        let suppression = Arc::new(SuppressionRegistry::new());
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+        let pasted_cb = Arc::clone(&pasted);
+
+        let mut app = BlipApp::with_paste_launcher(
+            Arc::clone(&visibility),
+            sink,
+            platform,
+            store,
+            Arc::clone(&suppression),
+            None,
+            Box::new(move |payload, _flag| {
+                pasted_cb.lock().unwrap().push(payload);
+            }),
+        );
+        let ctx = egui::Context::default();
+        let _ = run_pass(&mut app, &ctx, egui::RawInput::default());
+        assert!(visibility.toggle());
+        let _ = run_pass(&mut app, &ctx, egui::RawInput::default());
+
+        // Simulate pointer press & release inside the first row (~y = 92 below header).
+        let pos = egui::pos2(120.0, 92.0);
+        let mut down = egui::RawInput::default();
+        down.events.push(egui::Event::PointerMoved(pos));
+        down.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_pass(&mut app, &ctx, down);
+
+        let mut up = egui::RawInput::default();
+        up.events.push(egui::Event::PointerMoved(pos));
+        up.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_pass(&mut app, &ctx, up);
+
+        assert!(!visibility.is_visible());
+        assert!(suppression.is_suppressed("click-target"));
+        assert_eq!(*pasted.lock().unwrap(), vec!["click-target".to_owned()]);
     }
 
     #[test]
