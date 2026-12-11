@@ -34,9 +34,7 @@ use crate::macos_settings::{
     build_settings_ui, make_hstack, make_label_ctrl, make_push_button, set_tab_bar_selection,
     SettingsRefs,
 };
-use crate::paste::{
-    clear_os_clipboard, run_stages_1_and_2, spawn_paste_background, ClipboardWriter,
-};
+use crate::paste::{clear_os_clipboard, ClipboardWriter};
 use crate::picker::PickerState;
 use crate::platform::macos::MacOsPlatformWindow;
 use crate::platform::PlatformWindow;
@@ -546,6 +544,58 @@ declare_class!(
     }
 
     unsafe impl BlipRowView {
+        #[method(mouseDownCanMoveWindow)]
+        fn mouse_down_can_move_window(&self) -> Bool {
+            Bool::NO
+        }
+
+        #[method(acceptsFirstMouse:)]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> Bool {
+            Bool::YES
+        }
+
+        #[method(hitTest:)]
+        fn hit_test(&self, point: NSPoint) -> *mut NSView {
+            let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
+            if hit.is_null() {
+                return core::ptr::null_mut();
+            }
+            let act_ptr = self.ivars().actions_ptr.get();
+            if act_ptr != 0 {
+                let act_view = unsafe { &*(act_ptr as *const NSView) };
+                let hit_ref = unsafe { &*hit };
+                let in_actions: Bool = unsafe { msg_send![hit_ref, isDescendantOf: act_view] };
+                if in_actions.as_bool() {
+                    return hit;
+                }
+            }
+            (self as *const Self as *mut Self).cast::<NSView>()
+        }
+
+        #[method(mouseDown:)]
+        fn mouse_down(&self, _event: &NSEvent) {
+            // Swallow mouseDown on the row so AppKit window-drag cannot hijack row clicks.
+        }
+
+        #[method(mouseUp:)]
+        fn mouse_up(&self, event: &NSEvent) {
+            let win_pt = unsafe { event.locationInWindow() };
+            let local_pt = self.convertPoint_fromView(win_pt, None);
+            let bounds = self.bounds();
+            let inside = local_pt.x >= bounds.origin.x
+                && local_pt.x <= bounds.origin.x + bounds.size.width
+                && local_pt.y >= bounds.origin.y
+                && local_pt.y <= bounds.origin.y + bounds.size.height;
+            if !inside {
+                return;
+            }
+            let ptr = self.ivars().controller_ptr.get();
+            if ptr != 0 {
+                let ctrl = unsafe { &*(ptr as *const BlipAppKitController) };
+                ctrl.activate_row(self.ivars().row_index.get());
+            }
+        }
+
         #[method(updateTrackingAreas)]
         fn update_tracking_areas(&self) {
             unsafe {
@@ -1753,7 +1803,8 @@ impl BlipAppKitController {
     fn hide_panel(&self, restore_focus: bool) {
         let platform = {
             let mut st = self.ivars().state.borrow_mut();
-            if !st.panel_visible {
+            let os_visible = st.platform.panel().is_some_and(|p| p.isVisible());
+            if !st.panel_visible && !os_visible {
                 return;
             }
             if let Some(panel) = st.platform.panel() {
@@ -1907,6 +1958,21 @@ impl BlipAppKitController {
         }
     }
 
+    fn activate_row(&self, row: usize) {
+        let valid = {
+            let mut st = self.ivars().state.borrow_mut();
+            if !st.panel_visible || row >= st.picker.filtered_len() {
+                false
+            } else {
+                st.picker.set_selected(row);
+                true
+            }
+        };
+        if valid {
+            self.activate_selected();
+        }
+    }
+
     fn activate_selected(&self) {
         let mut open_prefs = false;
         let action = {
@@ -2014,20 +2080,34 @@ impl BlipAppKitController {
             }
             return;
         }
-        if !paste_auto {
-            suppression.suppress_text(&payload);
-            let _ = platform.hide_and_restore_focus(true);
-            let _ = ArboardClipboardWriter.write_text(&payload);
+        // Always write selected text to the OS clipboard and hide the panel even if
+        // focus-restore returns false or paste injection is skipped, so Cmd+V works.
+        suppression.suppress_text(&payload);
+        let _ = ArboardClipboardWriter.write_text(&payload);
+        let restored = platform.hide_and_restore_focus(true);
+        if !paste_auto || !restored {
             return;
         }
         if paste_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
-        if run_stages_1_and_2(&payload, suppression.as_ref(), platform.as_ref()) {
-            spawn_paste_background(payload, paste_in_flight);
-        } else {
-            paste_in_flight.store(false, Ordering::Release);
+        struct NoopWriter;
+        impl ClipboardWriter for NoopWriter {
+            fn write_text(&self, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
         }
+        std::thread::spawn(move || {
+            let _ = crate::paste::run_stages_3_to_5(
+                "",
+                &NoopWriter,
+                &crate::paste::OsModifierInspector,
+                &crate::paste::EnigoKeyInjector,
+                std::time::Duration::from_millis(200),
+                std::time::Duration::from_millis(10),
+            );
+            paste_in_flight.store(false, Ordering::Release);
+        });
     }
 
     fn open_pairing_pin(&self) {
