@@ -1,6 +1,6 @@
 # ADR 0001: Native `eframe` (`glow`) Shell, Non-Activating Focus Model, and Bounded Local-First Architecture
 
-- **Status:** Accepted
+- **Status:** Accepted (Windows); Superseded on macOS by [ADR 0002](0002-native-appkit-macos-ui.md)
 - **Date:** 2026-12-10
 
 ## Context
