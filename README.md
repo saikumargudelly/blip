@@ -84,6 +84,20 @@ cargo build --release
 
 ---
 
+## Reference Documentation
+
+| Document | Description |
+| :--- | :--- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | High-level & technical design, module map, concurrency, and memory lifecycle |
+| [docs/DATA_AND_PROTOCOL.md](docs/DATA_AND_PROTOCOL.md) | SQLite schema/ERD, retention caps, and LAN sync wire protocol |
+| [docs/QA_BENCHMARKS.md](docs/QA_BENCHMARKS.md) | Automated test suite, cross-platform QA checklist, and footprint benchmarks |
+| [SECURITY.md](SECURITY.md) | Vulnerability reporting, pasteboard privacy rules, and LAN sync threat model |
+| [CONSTRAINTS.md](CONSTRAINTS.md) | Hard architectural and resource invariants |
+| [GLOSSARY.md](GLOSSARY.md) | Domain terminology |
+| [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records |
+
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE) for details.
