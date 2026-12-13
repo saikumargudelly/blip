@@ -754,6 +754,8 @@ pub struct SyncHandle {
 }
 
 enum SyncCommand {
+    StartPairingMode,
+    PairingSucceeded,
     PairTarget { target: String, pin: String },
     Shutdown,
 }
@@ -765,6 +767,7 @@ impl SyncHandle {
 
     pub fn open_pairing_window(&self) -> (String, String) {
         let pin = self.pairing.open_with_random_pin();
+        let _ = self.cmd_tx.try_send(SyncCommand::StartPairingMode);
         (self.local_name.clone(), pin)
     }
 
@@ -861,6 +864,7 @@ impl SyncGuard {
             on_ui_wake,
         };
 
+        let cmd_tx_for_actor = handle.cmd_tx.clone();
         let join_handle = std::thread::Builder::new()
             .name("blip-sync".to_owned())
             .spawn(move || {
@@ -870,7 +874,7 @@ impl SyncGuard {
                 else {
                     return;
                 };
-                rt.block_on(run_sync_actor(cfg, local_rx, cmd_rx));
+                rt.block_on(run_sync_actor(cfg, local_rx, cmd_rx, cmd_tx_for_actor));
             })
             .map_err(|e| format!("failed to spawn blip-sync thread: {e}"))?;
 
@@ -894,91 +898,127 @@ impl Drop for SyncGuard {
     }
 }
 
+struct ActiveDiscovery {
+    mdns: Option<ServiceDaemon>,
+    mdns_browse_task: Option<tokio::task::JoinHandle<()>>,
+    udp_beacon_task: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveDiscovery {
+    fn start(cfg: &SyncActorConfig, tcp_port: u16) -> Self {
+        let mdns = ServiceDaemon::new().ok();
+        let mut mdns_browse_task = None;
+        if let Some(ref daemon) = mdns {
+            let host = format!("{}.local.", cfg.local_peer_id);
+            let props = [
+                ("peer_id", cfg.local_peer_id.as_str()),
+                ("name", cfg.local_name.as_str()),
+            ];
+            if let Ok(info) = ServiceInfo::new(
+                MDNS_SERVICE_TYPE,
+                &cfg.local_peer_id,
+                &host,
+                "",
+                tcp_port,
+                &props[..],
+            ) {
+                let _ = daemon.register(info.enable_addr_auto());
+            }
+            if let Ok(browse_rx) = daemon.browse(MDNS_SERVICE_TYPE) {
+                let discovered_mdns = Arc::clone(&cfg.discovered);
+                let self_id = cfg.local_peer_id.clone();
+                mdns_browse_task = Some(tokio::spawn(async move {
+                    while let Ok(event) = browse_rx.recv_async().await {
+                        match event {
+                            ServiceEvent::ServiceResolved(info) => {
+                                let peer_id = info
+                                    .get_property_val_str("peer_id")
+                                    .unwrap_or("")
+                                    .to_owned();
+                                if peer_id.is_empty() || peer_id == self_id {
+                                    continue;
+                                }
+                                let name = info
+                                    .get_property_val_str("name")
+                                    .unwrap_or(&peer_id)
+                                    .to_owned();
+                                if let Some(ip) = info.get_addresses_v4().into_iter().next() {
+                                    let addr =
+                                        SocketAddr::new(std::net::IpAddr::V4(ip), info.get_port());
+                                    discovered_mdns
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(
+                                            peer_id.clone(),
+                                            DiscoveredPeer {
+                                                peer_id,
+                                                display_name: name,
+                                                addr,
+                                            },
+                                        );
+                                }
+                            }
+                            ServiceEvent::ServiceRemoved(_, fullname) => {
+                                let mut guard =
+                                    discovered_mdns.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.retain(|pid, _| !fullname.starts_with(pid));
+                            }
+                            _ => {}
+                        }
+                    }
+                }));
+            }
+        }
+
+        let local_peer_id = peer_id_from_pubkey(&cfg.identity.verifying_key().to_bytes());
+        let udp_beacon_task = spawn_udp_beacon_task(
+            local_peer_id,
+            cfg.local_name.clone(),
+            tcp_port,
+            Arc::clone(&cfg.discovered),
+            cfg.db_path.clone(),
+            cfg.identity.clone(),
+            Arc::clone(&cfg.pending_status),
+            cfg.on_ui_wake.clone(),
+        );
+
+        Self {
+            mdns,
+            mdns_browse_task,
+            udp_beacon_task,
+        }
+    }
+
+    fn shutdown(self) {
+        self.udp_beacon_task.abort();
+        if let Some(task) = self.mdns_browse_task {
+            task.abort();
+        }
+        if let Some(daemon) = self.mdns {
+            let _ = daemon.shutdown();
+        }
+    }
+}
+
 async fn run_sync_actor(
     cfg: SyncActorConfig,
     mut local_rx: mpsc::Receiver<String>,
     mut cmd_rx: mpsc::Receiver<SyncCommand>,
+    cmd_tx: mpsc::Sender<SyncCommand>,
 ) {
     let Ok(listener) = TcpListener::bind("0.0.0.0:0").await else {
         return;
     };
-    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-
-    let mdns = ServiceDaemon::new().ok();
-    if let Some(ref daemon) = mdns {
-        let host = format!("{}.local.", cfg.local_peer_id);
-        let props = [
-            ("peer_id", cfg.local_peer_id.as_str()),
-            ("name", cfg.local_name.as_str()),
-        ];
-        if let Ok(info) = ServiceInfo::new(
-            MDNS_SERVICE_TYPE,
-            &cfg.local_peer_id,
-            &host,
-            "",
-            port,
-            &props[..],
-        ) {
-            let _ = daemon.register(info.enable_addr_auto());
-        }
-        if let Ok(browse_rx) = daemon.browse(MDNS_SERVICE_TYPE) {
-            let discovered_mdns = Arc::clone(&cfg.discovered);
-            let self_id = cfg.local_peer_id.clone();
-            tokio::spawn(async move {
-                while let Ok(event) = browse_rx.recv_async().await {
-                    match event {
-                        ServiceEvent::ServiceResolved(info) => {
-                            let peer_id = info
-                                .get_property_val_str("peer_id")
-                                .unwrap_or("")
-                                .to_owned();
-                            if peer_id.is_empty() || peer_id == self_id {
-                                continue;
-                            }
-                            let name = info
-                                .get_property_val_str("name")
-                                .unwrap_or(&peer_id)
-                                .to_owned();
-                            if let Some(ip) = info.get_addresses_v4().into_iter().next() {
-                                let addr =
-                                    SocketAddr::new(std::net::IpAddr::V4(ip), info.get_port());
-                                discovered_mdns
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(
-                                        peer_id.clone(),
-                                        DiscoveredPeer {
-                                            peer_id,
-                                            display_name: name,
-                                            addr,
-                                        },
-                                    );
-                            }
-                        }
-                        ServiceEvent::ServiceRemoved(_, fullname) => {
-                            let mut guard =
-                                discovered_mdns.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.retain(|pid, _| !fullname.starts_with(pid));
-                        }
-                        _ => {}
-                    }
-                }
-            });
-        }
-    }
-
     let tcp_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-    let local_peer_id = peer_id_from_pubkey(&cfg.identity.verifying_key().to_bytes());
-    spawn_udp_beacon_task(
-        local_peer_id,
-        cfg.local_name.clone(),
-        tcp_port,
-        Arc::clone(&cfg.discovered),
-        cfg.db_path.clone(),
-        cfg.identity.clone(),
-        Arc::clone(&cfg.pending_status),
-        cfg.on_ui_wake.clone(),
-    );
+
+    let mut active_discovery: Option<ActiveDiscovery> = None;
+    let mut pairing_deadline: Option<tokio::time::Instant> = None;
+    const PAIRING_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
+    const RETRY_DELAYS: [Duration; 3] = [
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+    ];
 
     loop {
         tokio::select! {
@@ -990,10 +1030,12 @@ async fn run_sync_actor(
                     let pair_c = Arc::clone(&cfg.pairing);
                     let dirty_c = Arc::clone(&cfg.remote_dirty);
                     let cb_c = cfg.on_ui_wake.clone();
+                    let cmd_tx_c = cmd_tx.clone();
                     tokio::spawn(async move {
                         let Ok(store) = ClipboardStore::open(&db_p) else { return; };
                         let store_arc = Arc::new(Mutex::new(store));
-                        let _ = handle_inbound_connection(
+                        let was_pairing = pair_c.current_pin_if_active().is_some();
+                        if handle_inbound_connection(
                             stream,
                             &id_c,
                             &name_c,
@@ -1001,7 +1043,9 @@ async fn run_sync_actor(
                             &store_arc,
                             &dirty_c,
                             cb_c.as_ref(),
-                        ).await;
+                        ).await.is_ok() && was_pairing && pair_c.current_pin_if_active().is_none() {
+                            let _ = cmd_tx_c.try_send(SyncCommand::PairingSucceeded);
+                        }
                     });
                 }
             }
@@ -1022,20 +1066,61 @@ async fn run_sync_actor(
                         let is_trusted = store.get_trusted_peer_key(&peer.peer_id).ok().flatten().is_some();
                         if is_trusted {
                             let store_arc = Arc::new(Mutex::new(store));
-                            let _ = send_clipboard_entry_noise(peer.addr, &id_c, &store_arc, &payload).await;
+                            if send_clipboard_entry_noise(peer.addr, &id_c, &store_arc, &payload)
+                                .await
+                                .is_err()
+                            {
+                                for delay in RETRY_DELAYS {
+                                    tokio::time::sleep(delay).await;
+                                    if send_clipboard_entry_noise(peer.addr, &id_c, &store_arc, &payload)
+                                        .await
+                                        .is_ok()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     });
                 }
             }
+            _ = async {
+                match pairing_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(disc) = active_discovery.take() {
+                    disc.shutdown();
+                }
+                pairing_deadline = None;
+            }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
+                    SyncCommand::StartPairingMode => {
+                        if active_discovery.is_none() {
+                            active_discovery = Some(ActiveDiscovery::start(&cfg, tcp_port));
+                        }
+                        pairing_deadline = Some(tokio::time::Instant::now() + PAIRING_INACTIVITY_TIMEOUT);
+                    }
+                    SyncCommand::PairingSucceeded => {
+                        if let Some(disc) = active_discovery.take() {
+                            disc.shutdown();
+                        }
+                        pairing_deadline = None;
+                    }
                     SyncCommand::PairTarget { target, pin } => {
+                        if active_discovery.is_none() {
+                            active_discovery = Some(ActiveDiscovery::start(&cfg, tcp_port));
+                        }
+                        pairing_deadline = Some(tokio::time::Instant::now() + PAIRING_INACTIVITY_TIMEOUT);
                         let resolved_addr = resolve_pair_target(&target, &cfg.discovered);
                         let db_p = cfg.db_path.clone();
                         let id_c = cfg.identity.clone();
                         let name_c = cfg.local_name.clone();
                         let status_c = Arc::clone(&cfg.pending_status);
                         let wake_c = cfg.on_ui_wake.clone();
+                        let cmd_tx_c = cmd_tx.clone();
                         tokio::spawn(async move {
                             let msg = match resolved_addr {
                                 Some(addr) => {
@@ -1045,7 +1130,10 @@ async fn run_sync_actor(
                                         Ok(store) => {
                                             let store_arc = Arc::new(Mutex::new(store));
                                             match pair_with_peer_addr(addr, &pin, &id_c, &name_c, &store_arc).await {
-                                                Ok(peer_name) => format!("Paired with '{peer_name}'"),
+                                                Ok(peer_name) => {
+                                                    let _ = cmd_tx_c.try_send(SyncCommand::PairingSucceeded);
+                                                    format!("Paired with '{peer_name}'")
+                                                }
                                                 Err(err) => format!("Pairing failed: {err}"),
                                             }
                                         }
@@ -1066,8 +1154,8 @@ async fn run_sync_actor(
         }
     }
 
-    if let Some(daemon) = mdns {
-        let _ = daemon.shutdown();
+    if let Some(disc) = active_discovery.take() {
+        disc.shutdown();
     }
 }
 
@@ -1114,7 +1202,7 @@ fn spawn_udp_beacon_task(
     identity: SigningKey,
     pending_status: Arc<Mutex<Option<String>>>,
     on_ui_wake: Option<Arc<dyn Fn() + Send + Sync>>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(std_sock) = std::net::UdpSocket::bind(("0.0.0.0", UDP_BEACON_PORT)) else {
             return;
@@ -1224,7 +1312,7 @@ fn spawn_udp_beacon_task(
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
