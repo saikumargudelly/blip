@@ -245,6 +245,9 @@
       overflow: hidden;
       font-size: 13px;
     }
+    .blip-win.win-mode {
+      border-radius: 8px;
+    }
     .blip-head {
       display: flex;
       align-items: center;
@@ -770,7 +773,7 @@
               <button type="button" class="blip-head-btn" id="demoReset" title="Reset demo search">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
               </button>
-              <button type="button" class="blip-head-btn" title="Preferences">
+              <button type="button" class="blip-head-btn" id="demoGear" title="Settings (⌘,)">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
               </button>
             </div>
@@ -1053,19 +1056,171 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
       var expandedId = 1;
       var query = "";
       var pairing = false;
+      var showSettings = false;
+      var lanSyncEnabled = true;
+      var autoPasteEnabled = true;
 
       var listEl = document.getElementById("demoList");
       var inputEl = document.getElementById("demoInput");
       var statusEl = document.getElementById("demoStatus");
       var pairBtn = document.getElementById("demoPairBtn");
       var resetBtn = document.getElementById("demoReset");
+      var gearBtn = document.getElementById("demoGear");
 
       function modKey(n) {
         return (os === "mac" ? "⌘" : "Ctrl ") + n;
       }
 
+      function renderSpecialCard(title, subtitle, codeLine, actionLabel, onAction) {
+        listEl.innerHTML = "";
+        var card = document.createElement("div");
+        card.className = "blip-row expanded";
+        card.style.padding = "10px 10px 12px";
+
+        var t = document.createElement("div");
+        t.style.fontWeight = "600";
+        t.style.color = "var(--text)";
+        t.style.marginBottom = "4px";
+        t.textContent = title;
+        card.appendChild(t);
+
+        var sub = document.createElement("div");
+        sub.style.fontSize = "12px";
+        sub.style.color = "var(--muted)";
+        sub.style.marginBottom = "8px";
+        sub.textContent = subtitle;
+        card.appendChild(sub);
+
+        if (codeLine) {
+          var pre = document.createElement("div");
+          pre.className = "blip-body-pre";
+          pre.textContent = codeLine;
+          card.appendChild(pre);
+        }
+
+        if (actionLabel && onAction) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "blip-pair-link";
+          btn.style.marginTop = "8px";
+          btn.textContent = actionLabel;
+          btn.addEventListener("click", onAction);
+          card.appendChild(btn);
+        }
+
+        listEl.appendChild(card);
+      }
+
+      function renderSettings() {
+        listEl.innerHTML = "";
+        var wrap = document.createElement("div");
+        wrap.style.padding = "6px 8px";
+        wrap.style.display = "flex";
+        wrap.style.flexDirection = "column";
+        wrap.style.gap = "8px";
+
+        var hdr = document.createElement("div");
+        hdr.style.display = "flex";
+        hdr.style.justifyContent = "space-between";
+        hdr.style.alignItems = "center";
+        hdr.style.fontSize = "12px";
+        hdr.style.fontWeight = "600";
+        hdr.style.color = "var(--text)";
+        hdr.innerHTML = "<span>" + (os === "mac" ? "Settings" : "Blip Preferences") + "</span>";
+        var back = document.createElement("button");
+        back.type = "button";
+        back.className = "blip-pair-link";
+        back.textContent = "Back";
+        back.addEventListener("click", function () {
+          showSettings = false;
+          render();
+        });
+        hdr.appendChild(back);
+        wrap.appendChild(hdr);
+
+        function addToggle(label, value, onToggle) {
+          var row = document.createElement("div");
+          row.className = "blip-row";
+          row.style.display = "flex";
+          row.style.justifyContent = "space-between";
+          row.style.alignItems = "center";
+          row.style.padding = "7px 8px";
+          var lbl = document.createElement("span");
+          lbl.style.fontSize = "12px";
+          lbl.style.color = "var(--text)";
+          lbl.textContent = label;
+          var val = document.createElement("span");
+          val.style.fontSize = "11px";
+          val.style.color = value ? "var(--accent, #6ea8fe)" : "var(--dim)";
+          val.textContent = value ? "On" : "Off";
+          row.appendChild(lbl);
+          row.appendChild(val);
+          row.addEventListener("click", function () {
+            onToggle();
+            renderSettings();
+          });
+          wrap.appendChild(row);
+        }
+
+        addToggle("LAN Sync (SPAKE2 + Noise_XX)", lanSyncEnabled, function () {
+          lanSyncEnabled = !lanSyncEnabled;
+          statusEl.innerHTML = lanSyncEnabled
+            ? (pairing ? '<i class="blip-dot"></i>Paired (WIN-PC)' : '<i class="blip-dot"></i>1 Peer Nearby')
+            : '<i class="blip-dot" style="opacity:0.35"></i>Sync Off';
+        });
+        addToggle("Auto-paste on Enter", autoPasteEnabled, function () {
+          autoPasteEnabled = !autoPasteEnabled;
+        });
+
+        var info = document.createElement("div");
+        info.style.fontSize = "11px";
+        info.style.color = "var(--dim)";
+        info.style.padding = "4px 8px 0";
+        info.textContent = os === "mac" ? "Shortcut: ⌥V · Glass theme: Dark" : "Shortcut: Ctrl+Shift+V · Tray mode";
+        wrap.appendChild(info);
+
+        listEl.appendChild(wrap);
+      }
+
       function render() {
+        if (showSettings) {
+          renderSettings();
+          return;
+        }
+
         var q = query.trim().toLowerCase();
+        if (q === "/pair") {
+          renderSpecialCard(
+            "Pair New Device (SPAKE2)",
+            "60-second pairing window active. Enter this PIN on your peer:",
+            "PIN: 482-915  ·  Expires in 58s",
+            pairing ? "Connected to WIN-PC" : "Simulate Pair Complete",
+            function () {
+              pairing = true;
+              statusEl.innerHTML = '<i class="blip-dot"></i>Paired (WIN-PC)';
+              pairBtn.textContent = "Connected";
+              query = "";
+              inputEl.value = "";
+              render();
+            }
+          );
+          return;
+        }
+        if (q === "/peers") {
+          renderSpecialCard(
+            "Nearby & Paired Peers",
+            "Discovered via mDNS on local Wi-Fi:",
+            "WIN-PC       · Paired · 192.168.1.42\nMacBook-Air  · Nearby · Ready to pair",
+            "Back to History",
+            function () {
+              query = "";
+              inputEl.value = "";
+              render();
+            }
+          );
+          return;
+        }
+
         var filtered = entries.filter(function (e) {
           if (!q) return true;
           if (e.isImage) {
@@ -1177,14 +1332,40 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
       }
 
       inputEl.addEventListener("input", function () {
+        showSettings = false;
         query = inputEl.value;
         render();
       });
 
+      inputEl.addEventListener("keydown", function (ev) {
+        var rows = listEl.querySelectorAll(".blip-row");
+        if (!rows.length || showSettings) return;
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          selectedIdx = Math.min(rows.length - 1, selectedIdx + 1);
+          render();
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          selectedIdx = Math.max(0, selectedIdx - 1);
+          render();
+        } else if (ev.key === "Enter") {
+          ev.preventDefault();
+          var prev = statusEl.innerHTML;
+          statusEl.innerHTML = '<i class="blip-dot"></i>Pasted to active app';
+          setTimeout(function () { statusEl.innerHTML = prev; }, 1400);
+        }
+      });
+
       resetBtn.addEventListener("click", function () {
+        showSettings = false;
         query = "";
         inputEl.value = "";
         expandedId = null;
+        render();
+      });
+
+      gearBtn.addEventListener("click", function () {
+        showSettings = !showSettings;
         render();
       });
 
@@ -1202,6 +1383,7 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
           document.querySelectorAll(".os-switch button").forEach(function (b) {
             b.classList.toggle("active", b === btn);
           });
+          document.getElementById("demoWin").classList.toggle("win-mode", os === "win");
           expandedId = os === "mac" ? 1 : 2;
           render();
         });
