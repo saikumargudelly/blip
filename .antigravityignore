@@ -1,0 +1,23 @@
+# Version control & environment
+.git/
+.env*
+*.log
+
+# Rust / Cargo build & cache artifacts
+target/
+**/*.rs.bk
+*.pdb
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Packaging / distribution outputs
+*.dmg
+*.app/
+*.exe
+*.msi
