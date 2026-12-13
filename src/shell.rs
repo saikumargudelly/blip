@@ -24,8 +24,8 @@ pub const PREFS_HEIGHT: f32 = 520.0;
 const HIDDEN_IDLE_SIZE: [f32; 2] = [1.0, 1.0];
 const OFFSCREEN_IDLE_POS: [f32; 2] = [-10_000.0, -10_000.0];
 const SEARCH_INPUT_ID: &str = "blip_search_input";
-pub const GLASS_CORNER_RADIUS: f32 = 12.0;
-const ROW_CORNER_RADIUS: f32 = 6.0;
+pub const GLASS_CORNER_RADIUS: f32 = 20.0;
+const ROW_CORNER_RADIUS: f32 = 12.0;
 const FOOTER_HEIGHT: f32 = 28.0;
 
 pub type PasteLauncher = Box<dyn Fn(String, Arc<AtomicBool>) + Send + Sync>;
@@ -69,7 +69,11 @@ impl GlassPalette {
 /// Returns the outer Liquid Glass `egui::Frame` for `CentralPanel`.
 pub fn glass_panel_frame(dark_mode: bool, has_native_backdrop: bool) -> egui::Frame {
     let fill = if has_native_backdrop {
-        egui::Color32::TRANSPARENT
+        if dark_mode {
+            egui::Color32::from_rgba_unmultiplied(20, 22, 28, 150)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(248, 250, 255, 170)
+        }
     } else if dark_mode {
         egui::Color32::from_rgba_unmultiplied(20, 22, 28, 224)
     } else {
@@ -92,6 +96,56 @@ pub fn glass_panel_frame(dark_mode: bool, has_native_backdrop: bool) -> egui::Fr
         inner_margin: egui::Margin::same(12.0),
         ..Default::default()
     }
+}
+
+fn paint_diagonal_specular_rim(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    dark_mode: bool,
+) {
+    let base_col = if dark_mode {
+        egui::Color32::from_white_alpha(20)
+    } else {
+        egui::Color32::from_white_alpha(64)
+    };
+    painter.rect_stroke(
+        rect,
+        egui::Rounding::same(radius),
+        egui::Stroke::new(1.0, base_col),
+    );
+    let tl_col = if dark_mode {
+        egui::Color32::from_white_alpha(128)
+    } else {
+        egui::Color32::from_white_alpha(217)
+    };
+    let br_col = if dark_mode {
+        egui::Color32::from_white_alpha(87)
+    } else {
+        egui::Color32::from_white_alpha(166)
+    };
+    let span_x = (rect.width() * 0.34).min(120.0);
+    let span_y = (rect.height() * 0.28).min(90.0);
+    painter.hline(
+        (rect.left() + radius)..=(rect.left() + radius + span_x).min(rect.right() - radius),
+        rect.top() + 0.5,
+        egui::Stroke::new(1.0, tl_col),
+    );
+    painter.vline(
+        rect.left() + 0.5,
+        (rect.top() + radius)..=(rect.top() + radius + span_y).min(rect.bottom() - radius),
+        egui::Stroke::new(1.0, tl_col),
+    );
+    painter.hline(
+        (rect.right() - radius - span_x).max(rect.left() + radius)..=(rect.right() - radius),
+        rect.bottom() - 0.5,
+        egui::Stroke::new(1.0, br_col),
+    );
+    painter.vline(
+        rect.right() - 0.5,
+        (rect.bottom() - radius - span_y).max(rect.top() + radius)..=(rect.bottom() - radius),
+        egui::Stroke::new(1.0, br_col),
+    );
 }
 
 /// Returns the frosted highlight fill for a picker list row, keeping keyboard selection
@@ -567,9 +621,9 @@ impl BlipApp {
         let panel_frame = glass_panel_frame(dark_mode, has_native_backdrop);
         let palette = GlassPalette::from_theme(dark_mode);
         let sep_color = if dark_mode {
-            egui::Color32::from_white_alpha(20)
+            egui::Color32::from_white_alpha(18)
         } else {
-            egui::Color32::from_black_alpha(20)
+            egui::Color32::from_black_alpha(18)
         };
         let hint_color = if dark_mode {
             egui::Color32::from_white_alpha(100)
@@ -587,6 +641,12 @@ impl BlipApp {
         egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ctx, |ui| {
+                paint_diagonal_specular_rim(
+                    ui.painter(),
+                    ui.max_rect(),
+                    GLASS_CORNER_RADIUS,
+                    dark_mode,
+                );
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 ui.visuals_mut().widgets.noninteractive.bg_fill = egui::Color32::TRANSPARENT;
                 #[cfg(target_os = "windows")]
@@ -665,17 +725,37 @@ impl BlipApp {
                                         .color(palette.text_muted),
                                 );
                                 ui.add_space(8.0);
-                                let search_width = (ui.available_width() - 52.0).max(80.0);
-                                let response = ui.add(
-                                    egui::TextEdit::singleline(&mut self.query)
-                                        .id(search_id)
-                                        .frame(false)
-                                        .font(egui::FontId::proportional(16.0))
-                                        .text_color(palette.text_primary)
-                                        .hint_text("Search or /pair, /peers…")
-                                        .desired_width(search_width),
+                                let search_width = (ui.available_width() - 56.0).max(80.0);
+                                let search_bg = if dark_mode {
+                                    egui::Color32::from_white_alpha(15)
+                                } else {
+                                    egui::Color32::from_white_alpha(115)
+                                };
+                                let mut inner_resp: Option<egui::Response> = None;
+                                let pill_frame = egui::Frame::none()
+                                    .fill(search_bg)
+                                    .rounding(egui::Rounding::same(8.0))
+                                    .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                                    .show(ui, |ui| {
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.query)
+                                                .id(search_id)
+                                                .frame(false)
+                                                .font(egui::FontId::proportional(15.0))
+                                                .text_color(palette.text_primary)
+                                                .hint_text("Search or /pair, /peers…")
+                                                .desired_width((search_width - 16.0).max(60.0)),
+                                        );
+                                        inner_resp = Some(resp);
+                                    });
+                                let response = inner_resp.expect("search TextEdit rendered");
+                                text_edit_rect = pill_frame.response.rect;
+                                paint_diagonal_specular_rim(
+                                    ui.painter(),
+                                    text_edit_rect,
+                                    8.0,
+                                    dark_mode,
                                 );
-                                text_edit_rect = response.rect;
                                 if response.changed() {
                                     self.picker.refilter(&self.query);
                                 }
@@ -855,6 +935,18 @@ impl BlipApp {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             let base_height = crate::ui_metrics::COMPACT_ROW_HEIGHT as f32;
                             let expanded_height = crate::ui_metrics::EXPANDED_ROW_HEIGHT as f32;
+                            let hover_state_id = ui.id().with("active_hover_entry");
+                            let anim_lock_id = ui.id().with("hover_anim_lock");
+                            let prev_hover_id = ui.ctx().data(|d| {
+                                d.get_temp::<Option<i64>>(hover_state_id).unwrap_or(None)
+                            });
+                            let was_animating = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(anim_lock_id).unwrap_or(false));
+                            let pointer_moved =
+                                ui.ctx().input(|i| i.pointer.delta().length_sq() >= 1.0);
+                            let mut next_hover_id: Option<i64> = None;
+                            let mut next_animating = false;
 
                             for (row_idx, entry) in self.picker.filtered_entries() {
                                 let is_selected = row_idx == selected_idx;
@@ -866,16 +958,15 @@ impl BlipApp {
                                     .or_else(|| (entry.origin == "remote").then_some("LAN"));
 
                                 let row_id = ui.id().with("accordion").with(entry.id);
-                                let was_hovered = ui
-                                    .ctx()
-                                    .data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
+                                let target_hovered = prev_hover_id == Some(entry.id);
                                 let linear_anim = ui.ctx().animate_bool_with_time(
                                     row_id,
-                                    was_hovered,
+                                    target_hovered,
                                     crate::ui_metrics::ROW_EXPAND_SECS as f32,
                                 );
                                 if linear_anim > 0.0 && linear_anim < 1.0 {
                                     ui.ctx().request_repaint();
+                                    next_animating = true;
                                 }
                                 let anim = linear_anim * linear_anim * (3.0 - 2.0 * linear_anim);
 
@@ -888,34 +979,37 @@ impl BlipApp {
                                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 let is_hovered =
                                     resp.hovered() || ui.rect_contains_pointer(row_rect);
-                                ui.ctx().data_mut(|d| d.insert_temp(row_id, is_hovered));
+                                if is_hovered {
+                                    next_hover_id = Some(entry.id);
+                                }
 
                                 if is_selected || anim > 0.01 {
                                     let card = row_rect.shrink2(egui::vec2(2.0, 0.0));
-                                    let alpha = if is_selected {
-                                        (10.0 + 8.0 * anim).round() as u8
-                                    } else {
-                                        (15.0 * anim).round() as u8
-                                    };
                                     let fill = if dark_mode {
-                                        egui::Color32::from_white_alpha(alpha)
+                                        let a = if anim > 0.01 {
+                                            (23.0 * anim).round().max(15.0) as u8
+                                        } else {
+                                            16
+                                        };
+                                        egui::Color32::from_white_alpha(a)
                                     } else {
-                                        egui::Color32::from_black_alpha(alpha)
-                                    };
-                                    let stroke_color = if is_selected {
-                                        palette.pill_stroke
-                                    } else {
-                                        palette.pill_stroke.gamma_multiply(anim)
+                                        let a = if anim > 0.01 {
+                                            (140.0 * anim).round().max(95.0) as u8
+                                        } else {
+                                            110
+                                        };
+                                        egui::Color32::from_white_alpha(a)
                                     };
                                     ui.painter().rect_filled(
                                         card,
                                         egui::Rounding::same(ROW_CORNER_RADIUS),
                                         fill,
                                     );
-                                    ui.painter().rect_stroke(
+                                    paint_diagonal_specular_rim(
+                                        ui.painter(),
                                         card,
-                                        egui::Rounding::same(ROW_CORNER_RADIUS),
-                                        egui::Stroke::new(1.0_f32, stroke_color),
+                                        ROW_CORNER_RADIUS,
+                                        dark_mode,
                                     );
                                 }
 
@@ -1080,6 +1174,17 @@ impl BlipApp {
                                     resp.scroll_to_me(Some(egui::Align::Center));
                                 }
                             }
+                            let keep_locked =
+                                was_animating && !pointer_moved && prev_hover_id.is_some();
+                            let committed_hover = if keep_locked {
+                                prev_hover_id
+                            } else {
+                                next_hover_id
+                            };
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(hover_state_id, committed_hover);
+                                d.insert_temp(anim_lock_id, next_animating);
+                            });
                         });
                 }
 

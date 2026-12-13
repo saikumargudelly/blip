@@ -36,7 +36,9 @@ use crate::macos_settings::{
 };
 use crate::paste::{clear_os_clipboard, ClipboardWriter};
 use crate::picker::{reclaim_idle_memory, PickerState};
-use crate::platform::macos::MacOsPlatformWindow;
+use crate::platform::macos::{
+    apply_diagonal_glass_rim, remove_diagonal_glass_rim, MacOsPlatformWindow,
+};
 use crate::platform::PlatformWindow;
 use crate::sync::{parse_slash_command, SlashCommand, SyncHandle};
 use crate::watcher::SuppressionRegistry;
@@ -181,6 +183,7 @@ struct MacOsUiState {
     scroll_view_ptr: usize,
     status_label_ptr: usize,
     empty_label_ptr: usize,
+    header_sep_ptr: usize,
     footer_sep_ptr: usize,
     pair_btn_ptr: usize,
     thumb_cache: Vec<(i64, Retained<NSImage>)>,
@@ -670,7 +673,7 @@ declare_class!(
         }
 
         #[method(mouseExited:)]
-        fn mouse_exited(&self, _event: &NSEvent) {
+        fn mouse_exited(&self, event: &NSEvent) {
             let act_ptr = self.ivars().actions_ptr.get();
             if act_ptr != 0 {
                 let v = unsafe { &*(act_ptr as *const NSView) };
@@ -679,7 +682,8 @@ declare_class!(
             let ptr = self.ivars().controller_ptr.get();
             if ptr != 0 {
                 let ctrl = unsafe { &*(ptr as *const BlipAppKitController) };
-                ctrl.clear_hovered_row_if(self.ivars().row_index.get());
+                let win_pt = unsafe { event.locationInWindow() };
+                ctrl.clear_hovered_row_if_outside(self.ivars().row_index.get(), win_pt);
             }
         }
     }
@@ -1034,11 +1038,17 @@ declare_class!(
         #[method(windowDidResize:)]
         fn window_did_resize(&self, _notification: &NSNotification) {
             if let Ok(mut st) = self.ivars().state.try_borrow_mut() {
+                let is_light = st.glass_theme == "light_popover";
                 if let Some(panel) = st.platform.panel() {
                     let size = panel.frame().size;
                     if size.width >= MIN_PANEL_WIDTH && size.height >= MIN_PANEL_HEIGHT {
                         st.picker_size = (size.width, size.height);
                     }
+                }
+                st.platform.refresh_root_glass_rim(is_light);
+                if st.search_field_ptr != 0 {
+                    let sf = unsafe { &*(st.search_field_ptr as *const NSView) };
+                    unsafe { style_search_field_layer(sf, is_light) };
                 }
             }
         }
@@ -1348,6 +1358,16 @@ declare_class!(
             st.glass_theme = theme.to_owned();
             let _ = st.store.set_config(CONFIG_KEY_GLASS_THEME, theme);
             st.platform.apply_glass_theme(theme);
+            if st.search_field_ptr != 0 {
+                let sf = unsafe { &*(st.search_field_ptr as *const NSView) };
+                unsafe { style_search_field_layer(sf, theme == "light_popover") };
+            }
+            for sep_ptr in [st.header_sep_ptr, st.footer_sep_ptr] {
+                if sep_ptr != 0 {
+                    let sep = unsafe { &*(sep_ptr as *const NSView) };
+                    unsafe { apply_glass_hairline(sep, theme == "light_popover") };
+                }
+            }
         }
 
         #[method(toggleHoverAccordion:)]
@@ -1610,10 +1630,12 @@ impl BlipAppKitController {
                 ref store,
                 ref pinned_hashes,
                 ref mut thumb_cache,
+                ref glass_theme,
                 hover_accordion,
                 hovered_row,
                 ..
             } = *st;
+            let is_light = glass_theme == "light_popover";
             let is_expanded = hover_accordion && hovered_row == Some(row_idx);
             let is_selected = picker.selected_index() == row_idx;
             let (_, entry) = picker.filtered_entries().nth(row_idx)?;
@@ -1639,22 +1661,32 @@ impl BlipAppKitController {
                 ));
                 if is_expanded || is_selected {
                     cell.setWantsLayer(true);
-                    let bg = if is_expanded {
-                        NSColor::colorWithCalibratedWhite_alpha(1.0, 0.08)
+                    let bg = if is_light {
+                        NSColor::colorWithCalibratedWhite_alpha(1.0, 0.55)
                     } else {
-                        NSColor::colorWithCalibratedWhite_alpha(1.0, 0.06)
+                        NSColor::colorWithCalibratedWhite_alpha(1.0, 0.09)
                     };
                     let layer: Option<Retained<AnyObject>> = msg_send_id![&*cell, layer];
                     if let Some(layer) = layer {
                         let cg_color: *const c_void = msg_send![&bg, CGColor];
                         let _: () = msg_send![&layer, setBackgroundColor: cg_color];
-                        let _: () = msg_send![&layer, setCornerRadius: 6.0_f64];
+                        let _: () = msg_send![&layer, setCornerRadius: 12.0_f64];
+                        let _: () = msg_send![&layer, setCornerCurve: ns_string!("continuous")];
+                        let _: () = msg_send![&layer, setBorderWidth: 0.0_f64];
+                        apply_diagonal_glass_rim(
+                            &layer,
+                            NSRect::new(NSPoint::ZERO, NSSize::new(width, height)),
+                            12.0,
+                            is_light,
+                        );
                     }
                 } else {
                     let layer: Option<Retained<AnyObject>> = msg_send_id![&*cell, layer];
                     if let Some(layer) = layer {
+                        remove_diagonal_glass_rim(&layer);
                         let clear: *const c_void = core::ptr::null();
                         let _: () = msg_send![&layer, setBackgroundColor: clear];
+                        let _: () = msg_send![&layer, setBorderWidth: 0.0_f64];
                     }
                     cell.setWantsLayer(false);
                 }
@@ -2260,11 +2292,29 @@ impl BlipAppKitController {
         }
     }
 
-    fn clear_hovered_row_if(&self, row: usize) {
-        let is_current = self.ivars().state.borrow().hovered_row == Some(row);
-        if is_current {
-            self.set_hovered_row(None);
+    fn clear_hovered_row_if_outside(&self, row: usize, win_pt: NSPoint) {
+        let (is_current, tv_ptr) = {
+            let st = self.ivars().state.borrow();
+            (st.hovered_row == Some(row), st.table_view_ptr)
+        };
+        if !is_current {
+            return;
         }
+        if tv_ptr != 0 {
+            let tv = unsafe { &*(tv_ptr as *const NSTableView) };
+            let tv_pt = tv.convertPoint_fromView(win_pt, None);
+            let target_row: NSInteger = unsafe { msg_send![tv, rowAtPoint: tv_pt] };
+            let next_pt = NSPoint::new(tv_pt.x, tv_pt.y + 5.0);
+            let gap_row: NSInteger = unsafe { msg_send![tv, rowAtPoint: next_pt] };
+            if (target_row >= 0 && (target_row as usize) != row)
+                || (gap_row >= 0 && (gap_row as usize) != row)
+            {
+                // Cursor moved onto another row (or across the 4pt gap); let its
+                // mouseEntered: transition atomically so collapsing doesn't jump rows.
+                return;
+            }
+        }
+        self.set_hovered_row(None);
     }
 
     fn save_device_name(&self) {
@@ -2595,6 +2645,204 @@ pub struct NativeUiParams<'a> {
     pub hotkey_rebinder: Option<Box<dyn HotkeyRebinder>>,
 }
 
+fn padded_text_field_cell_class() -> Option<&'static objc2::runtime::AnyClass> {
+    if let Some(cls) = objc2::runtime::AnyClass::get("BlipPaddedTextFieldCell") {
+        return Some(cls);
+    }
+    let super_cls = objc2::runtime::AnyClass::get("NSTextFieldCell")?;
+    unsafe extern "C" fn drawing_rect_for_bounds(
+        this: &AnyObject,
+        _cmd: Sel,
+        bounds: NSRect,
+    ) -> NSRect {
+        let super_cls = objc2::runtime::AnyClass::get("NSTextFieldCell").unwrap();
+        let mut r: NSRect = msg_send![super(this, super_cls), drawingRectForBounds: bounds];
+        r.origin.x += 8.0;
+        r.origin.y += 1.5;
+        r.size.width = (r.size.width - 16.0).max(10.0);
+        r.size.height = (r.size.height - 1.5).max(10.0);
+        r
+    }
+    unsafe extern "C" fn title_rect_for_bounds(
+        this: &AnyObject,
+        _cmd: Sel,
+        bounds: NSRect,
+    ) -> NSRect {
+        let super_cls = objc2::runtime::AnyClass::get("NSTextFieldCell").unwrap();
+        let mut r: NSRect = msg_send![super(this, super_cls), titleRectForBounds: bounds];
+        r.origin.x += 8.0;
+        r.origin.y += 1.5;
+        r.size.width = (r.size.width - 16.0).max(10.0);
+        r.size.height = (r.size.height - 1.5).max(10.0);
+        r
+    }
+    unsafe extern "C" fn draw_interior_with_frame(
+        this: &AnyObject,
+        _cmd: Sel,
+        mut cell_frame: NSRect,
+        control_view: *const AnyObject,
+    ) {
+        let super_cls = objc2::runtime::AnyClass::get("NSTextFieldCell").unwrap();
+        cell_frame.origin.x += 8.0;
+        cell_frame.origin.y += 1.5;
+        cell_frame.size.width = (cell_frame.size.width - 16.0).max(10.0);
+        cell_frame.size.height = (cell_frame.size.height - 1.5).max(10.0);
+        let _: () = msg_send![
+            super(this, super_cls),
+            drawInteriorWithFrame: cell_frame,
+            inView: control_view
+        ];
+    }
+    unsafe extern "C" fn edit_with_frame(
+        this: &AnyObject,
+        _cmd: Sel,
+        mut rect: NSRect,
+        control_view: *const AnyObject,
+        text_obj: *const AnyObject,
+        delegate: *const AnyObject,
+        event: *const AnyObject,
+    ) {
+        let super_cls = objc2::runtime::AnyClass::get("NSTextFieldCell").unwrap();
+        rect.origin.x += 8.0;
+        rect.origin.y += 1.5;
+        rect.size.width = (rect.size.width - 16.0).max(10.0);
+        rect.size.height = (rect.size.height - 1.5).max(10.0);
+        let _: () = msg_send![
+            super(this, super_cls),
+            editWithFrame: rect,
+            inView: control_view,
+            editor: text_obj,
+            delegate: delegate,
+            event: event
+        ];
+    }
+    unsafe extern "C" fn select_with_frame(
+        this: &AnyObject,
+        _cmd: Sel,
+        mut rect: NSRect,
+        control_view: *const AnyObject,
+        text_obj: *const AnyObject,
+        delegate: *const AnyObject,
+        sel_start: isize,
+        sel_length: isize,
+    ) {
+        let super_cls = objc2::runtime::AnyClass::get("NSTextFieldCell").unwrap();
+        rect.origin.x += 8.0;
+        rect.origin.y += 1.5;
+        rect.size.width = (rect.size.width - 16.0).max(10.0);
+        rect.size.height = (rect.size.height - 1.5).max(10.0);
+        let _: () = msg_send![
+            super(this, super_cls),
+            selectWithFrame: rect,
+            inView: control_view,
+            editor: text_obj,
+            delegate: delegate,
+            start: sel_start,
+            length: sel_length
+        ];
+    }
+    unsafe {
+        let raw_super = (super_cls as *const objc2::runtime::AnyClass)
+            .cast_mut()
+            .cast();
+        let cls_ptr =
+            objc2::ffi::objc_allocateClassPair(raw_super, c"BlipPaddedTextFieldCell".as_ptr(), 0);
+        if cls_ptr.is_null() {
+            return None;
+        }
+        let enc = c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}".as_ptr();
+        let enc_draw_int = c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}@".as_ptr();
+        let enc_edit = c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}@@@@".as_ptr();
+        let enc_select = c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}@@@qq".as_ptr();
+        let imp_draw: unsafe extern "C" fn() = core::mem::transmute(
+            drawing_rect_for_bounds as unsafe extern "C" fn(&AnyObject, Sel, NSRect) -> NSRect,
+        );
+        let imp_title: unsafe extern "C" fn() = core::mem::transmute(
+            title_rect_for_bounds as unsafe extern "C" fn(&AnyObject, Sel, NSRect) -> NSRect,
+        );
+        let imp_draw_int: unsafe extern "C" fn() = core::mem::transmute(
+            draw_interior_with_frame
+                as unsafe extern "C" fn(&AnyObject, Sel, NSRect, *const AnyObject),
+        );
+        let imp_edit: unsafe extern "C" fn() = core::mem::transmute(
+            edit_with_frame
+                as unsafe extern "C" fn(
+                    &AnyObject,
+                    Sel,
+                    NSRect,
+                    *const AnyObject,
+                    *const AnyObject,
+                    *const AnyObject,
+                    *const AnyObject,
+                ),
+        );
+        let imp_select: unsafe extern "C" fn() = core::mem::transmute(
+            select_with_frame
+                as unsafe extern "C" fn(
+                    &AnyObject,
+                    Sel,
+                    NSRect,
+                    *const AnyObject,
+                    *const AnyObject,
+                    *const AnyObject,
+                    isize,
+                    isize,
+                ),
+        );
+        let sel_draw: *const objc2::ffi::objc_selector =
+            core::mem::transmute(sel!(drawingRectForBounds:));
+        let sel_title: *const objc2::ffi::objc_selector =
+            core::mem::transmute(sel!(titleRectForBounds:));
+        let sel_draw_int: *const objc2::ffi::objc_selector =
+            core::mem::transmute(sel!(drawInteriorWithFrame:inView:));
+        let sel_edit: *const objc2::ffi::objc_selector =
+            core::mem::transmute(sel!(editWithFrame:inView:editor:delegate:event:));
+        let sel_select: *const objc2::ffi::objc_selector =
+            core::mem::transmute(sel!(selectWithFrame:inView:editor:delegate:start:length:));
+        objc2::ffi::class_addMethod(cls_ptr, sel_draw, Some(imp_draw), enc);
+        objc2::ffi::class_addMethod(cls_ptr, sel_title, Some(imp_title), enc);
+        objc2::ffi::class_addMethod(cls_ptr, sel_draw_int, Some(imp_draw_int), enc_draw_int);
+        objc2::ffi::class_addMethod(cls_ptr, sel_edit, Some(imp_edit), enc_edit);
+        objc2::ffi::class_addMethod(cls_ptr, sel_select, Some(imp_select), enc_select);
+        objc2::ffi::objc_registerClassPair(cls_ptr);
+    }
+    objc2::runtime::AnyClass::get("BlipPaddedTextFieldCell")
+}
+
+unsafe fn style_search_field_layer(view: &NSView, is_light: bool) {
+    view.setWantsLayer(true);
+    let bounds = view.bounds();
+    let radius = 8.0_f64;
+    let layer: Option<Retained<AnyObject>> = msg_send_id![view, layer];
+    if let Some(layer) = layer {
+        let bg = if is_light {
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.45)
+        } else {
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.06)
+        };
+        let bg_cg: *const c_void = msg_send![&bg, CGColor];
+        let _: () = msg_send![&layer, setBackgroundColor: bg_cg];
+        let _: () = msg_send![&layer, setBorderWidth: 0.0_f64];
+        let _: () = msg_send![&layer, setCornerRadius: radius];
+        let _: () = msg_send![&layer, setCornerCurve: ns_string!("continuous")];
+        apply_diagonal_glass_rim(&layer, bounds, radius, is_light);
+    }
+}
+
+unsafe fn apply_glass_hairline(view: &NSView, is_light: bool) {
+    view.setWantsLayer(true);
+    let layer: Option<Retained<AnyObject>> = msg_send_id![view, layer];
+    if let Some(layer) = layer {
+        let col = if is_light {
+            NSColor::colorWithCalibratedWhite_alpha(0.0, 0.07)
+        } else {
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.07)
+        };
+        let cg_color: *const c_void = msg_send![&col, CGColor];
+        let _: () = msg_send![&layer, setBackgroundColor: cg_color];
+    }
+}
+
 pub fn build_native_appkit_ui(
     mtm: MainThreadMarker,
     params: NativeUiParams<'_>,
@@ -2697,6 +2945,7 @@ pub fn build_native_appkit_ui(
         scroll_view_ptr: 0,
         status_label_ptr: 0,
         empty_label_ptr: 0,
+        header_sep_ptr: 0,
         footer_sep_ptr: 0,
         pair_btn_ptr: 0,
         thumb_cache: Vec::new(),
@@ -2821,6 +3070,15 @@ pub fn build_native_appkit_ui(
         )
     };
     unsafe {
+        if let Some(cell_cls) = padded_text_field_cell_class() {
+            let alloc_c: objc2::rc::Allocated<AnyObject> = msg_send_id![cell_cls, alloc];
+            let padded_cell: Retained<AnyObject> =
+                msg_send_id![alloc_c, initTextCell: ns_string!("")];
+            let _: () = msg_send![&*padded_cell, setEditable: true];
+            let _: () = msg_send![&*padded_cell, setSelectable: true];
+            let _: () = msg_send![&*padded_cell, setScrollable: true];
+            let _: () = msg_send![&search_field, setCell: &*padded_cell];
+        }
         search_field.setBezeled(false);
         search_field.setDrawsBackground(false);
         search_field.setFocusRingType(NSFocusRingType::None);
@@ -2833,6 +3091,7 @@ pub fn build_native_appkit_ui(
         );
         let del_obj: &AnyObject = &controller;
         let _: () = msg_send![&search_field, setDelegate: del_obj];
+        style_search_field_layer(&search_field, state.borrow().glass_theme == "light_popover");
         content_view.addSubview(&search_field);
     }
 
@@ -2886,13 +3145,7 @@ pub fn build_native_appkit_ui(
         )
     };
     unsafe {
-        top_sep.setWantsLayer(true);
-        let sep_col = NSColor::separatorColor();
-        let layer: Option<Retained<AnyObject>> = msg_send_id![&top_sep, layer];
-        if let Some(layer) = layer {
-            let cg_color: *const c_void = msg_send![&sep_col, CGColor];
-            let _: () = msg_send![&layer, setBackgroundColor: cg_color];
-        }
+        apply_glass_hairline(&top_sep, state.borrow().glass_theme == "light_popover");
         top_sep.setAutoresizingMask(
             NSAutoresizingMaskOptions::NSViewWidthSizable
                 | NSAutoresizingMaskOptions::NSViewMinYMargin,
@@ -2982,13 +3235,7 @@ pub fn build_native_appkit_ui(
         )
     };
     unsafe {
-        bot_sep.setWantsLayer(true);
-        let sep_col = NSColor::separatorColor();
-        let layer: Option<Retained<AnyObject>> = msg_send_id![&bot_sep, layer];
-        if let Some(layer) = layer {
-            let cg_color: *const c_void = msg_send![&sep_col, CGColor];
-            let _: () = msg_send![&layer, setBackgroundColor: cg_color];
-        }
+        apply_glass_hairline(&bot_sep, state.borrow().glass_theme == "light_popover");
         bot_sep.setAutoresizingMask(
             NSAutoresizingMaskOptions::NSViewWidthSizable
                 | NSAutoresizingMaskOptions::NSViewMaxYMargin,
@@ -3043,6 +3290,7 @@ pub fn build_native_appkit_ui(
         st.scroll_view_ptr = Retained::into_raw(scroll_view) as usize;
         st.status_label_ptr = Retained::into_raw(status_label) as usize;
         st.empty_label_ptr = Retained::into_raw(empty_lbl) as usize;
+        st.header_sep_ptr = Retained::into_raw(top_sep) as usize;
         st.footer_sep_ptr = Retained::into_raw(bot_sep) as usize;
         st.pair_btn_ptr = Retained::into_raw(pair_btn) as usize;
     }

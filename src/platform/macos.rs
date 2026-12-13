@@ -1,10 +1,13 @@
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
-use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::{
+    class, declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass,
+};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAutoresizingMaskOptions, NSBackingStoreType,
     NSColor, NSEvent, NSImage, NSPanel, NSScreen, NSStatusBar, NSStatusItem, NSStatusWindowLevel,
@@ -18,7 +21,166 @@ use crate::hotkey::{UiCommandSink, VisibilityState};
 use super::{clamp_origin_to_work_area, PlatformWindow, WorkArea};
 
 const KEY_RESIGN_TIMEOUT: Duration = Duration::from_millis(100);
-const GLASS_CORNER_RADIUS: f64 = 12.0;
+const GLASS_CORNER_RADIUS: f64 = 20.0;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPathCreateWithRoundedRect(
+        rect: NSRect,
+        corner_width: f64,
+        corner_height: f64,
+        transform: *const c_void,
+    ) -> *const c_void;
+    fn CGPathRelease(path: *const c_void);
+}
+
+#[link(name = "QuartzCore", kind = "framework")]
+extern "C" {}
+
+pub(crate) unsafe fn apply_diagonal_glass_rim(
+    layer: &AnyObject,
+    bounds: NSRect,
+    radius: f64,
+    is_light: bool,
+) {
+    if bounds.size.width <= 2.0 || bounds.size.height <= 2.0 {
+        return;
+    }
+    let Some(grad_cls) = AnyClass::get("CAGradientLayer") else {
+        return;
+    };
+    let Some(shape_cls) = AnyClass::get("CAShapeLayer") else {
+        return;
+    };
+
+    let sublayers: Option<Retained<objc2_foundation::NSArray<AnyObject>>> =
+        msg_send_id![layer, sublayers];
+    let mut existing: Option<*const AnyObject> = None;
+    if let Some(subs) = sublayers {
+        for sub in subs.iter() {
+            let name: Option<Retained<objc2_foundation::NSString>> = msg_send_id![sub, name];
+            if name.as_deref() == Some(ns_string!("blip_glass_rim")) {
+                existing = Some(sub as *const AnyObject);
+                break;
+            }
+        }
+    }
+
+    let _owned_grad: Option<Retained<AnyObject>>;
+    let grad: &AnyObject = match existing {
+        Some(ptr) => {
+            _owned_grad = None;
+            &*ptr
+        }
+        None => {
+            let g: Retained<AnyObject> = msg_send_id![grad_cls, layer];
+            let _: () = msg_send![&g, setName: ns_string!("blip_glass_rim")];
+            let _: () = msg_send![&g, setStartPoint: NSPoint::new(0.0, 1.0)];
+            let _: () = msg_send![&g, setEndPoint: NSPoint::new(1.0, 0.0)];
+
+            let n0: Retained<AnyObject> = msg_send_id![class!(NSNumber), numberWithDouble: 0.0_f64];
+            let n1: Retained<AnyObject> =
+                msg_send_id![class!(NSNumber), numberWithDouble: 0.26_f64];
+            let n2: Retained<AnyObject> =
+                msg_send_id![class!(NSNumber), numberWithDouble: 0.50_f64];
+            let n3: Retained<AnyObject> =
+                msg_send_id![class!(NSNumber), numberWithDouble: 0.74_f64];
+            let n4: Retained<AnyObject> = msg_send_id![class!(NSNumber), numberWithDouble: 1.0_f64];
+            let loc_arr: [*const AnyObject; 5] = [
+                Retained::as_ptr(&n0),
+                Retained::as_ptr(&n1),
+                Retained::as_ptr(&n2),
+                Retained::as_ptr(&n3),
+                Retained::as_ptr(&n4),
+            ];
+            let locs: Retained<AnyObject> = msg_send_id![
+                class!(NSArray),
+                arrayWithObjects: loc_arr.as_ptr(),
+                count: loc_arr.len()
+            ];
+            let _: () = msg_send![&g, setLocations: &*locs];
+
+            let mask: Retained<AnyObject> = msg_send_id![shape_cls, layer];
+            let clear_cg: *const AnyObject = msg_send![&NSColor::clearColor(), CGColor];
+            let white_cg: *const AnyObject = msg_send![&NSColor::whiteColor(), CGColor];
+            let _: () = msg_send![&mask, setFillColor: clear_cg];
+            let _: () = msg_send![&mask, setStrokeColor: white_cg];
+            let _: () = msg_send![&mask, setLineWidth: 1.0_f64];
+            let _: () = msg_send![&g, setMask: &*mask];
+            let _: () = msg_send![layer, addSublayer: &*g];
+            _owned_grad = Some(g);
+            _owned_grad.as_deref().unwrap()
+        }
+    };
+
+    let colors_vec = if is_light {
+        [
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.85),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.25),
+            NSColor::colorWithCalibratedWhite_alpha(0.0, 0.06),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.20),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.65),
+        ]
+    } else {
+        [
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.50),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.10),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.03),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.08),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.34),
+        ]
+    };
+    let cg_arr: [*const AnyObject; 5] = [
+        msg_send![&colors_vec[0], CGColor],
+        msg_send![&colors_vec[1], CGColor],
+        msg_send![&colors_vec[2], CGColor],
+        msg_send![&colors_vec[3], CGColor],
+        msg_send![&colors_vec[4], CGColor],
+    ];
+    let colors: Retained<AnyObject> = msg_send_id![
+        class!(NSArray),
+        arrayWithObjects: cg_arr.as_ptr(),
+        count: cg_arr.len()
+    ];
+    let _: () = msg_send![grad, setColors: &*colors];
+    let _: () = msg_send![grad, setFrame: bounds];
+    let _: () = msg_send![grad, setZPosition: 100.0_f64];
+
+    if let Some(mask) = msg_send_id![grad, mask] {
+        let mask: Retained<AnyObject> = mask;
+        let _: () = msg_send![&mask, setFrame: bounds];
+        let inset = NSRect::new(
+            NSPoint::new(0.5, 0.5),
+            NSSize::new(
+                (bounds.size.width - 1.0).max(1.0),
+                (bounds.size.height - 1.0).max(1.0),
+            ),
+        );
+        let r = (radius - 0.5)
+            .max(1.0)
+            .min(inset.size.width * 0.5)
+            .min(inset.size.height * 0.5);
+        let path = CGPathCreateWithRoundedRect(inset, r, r, core::ptr::null());
+        if !path.is_null() {
+            let _: () = msg_send![&mask, setPath: path];
+            CGPathRelease(path);
+        }
+    }
+}
+
+pub(crate) unsafe fn remove_diagonal_glass_rim(layer: &AnyObject) {
+    let sublayers: Option<Retained<objc2_foundation::NSArray<AnyObject>>> =
+        msg_send_id![layer, sublayers];
+    if let Some(subs) = sublayers {
+        for sub in subs.iter() {
+            let name: Option<Retained<objc2_foundation::NSString>> = msg_send_id![sub, name];
+            if name.as_deref() == Some(ns_string!("blip_glass_rim")) {
+                let _: () = msg_send![sub, removeFromSuperlayer];
+                break;
+            }
+        }
+    }
+}
 
 declare_class!(
     /// Non-activating `NSPanel` subclass injected over `winit`'s `WinitWindow` so Blip
@@ -184,7 +346,7 @@ impl MacOsPlatformWindow {
             let content_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, 520.0));
             let effect_view =
                 NSVisualEffectView::initWithFrame(mtm.alloc::<NSVisualEffectView>(), content_rect);
-            effect_view.setMaterial(NSVisualEffectMaterial::Popover);
+            effect_view.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
             effect_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
             effect_view.setState(NSVisualEffectState::Active);
             effect_view.setAutoresizingMask(
@@ -195,7 +357,9 @@ impl MacOsPlatformWindow {
             let layer: Option<Retained<AnyObject>> = msg_send_id![&effect_view, layer];
             if let Some(ref layer) = layer {
                 let _: () = msg_send![layer, setCornerRadius: GLASS_CORNER_RADIUS];
+                let _: () = msg_send![layer, setCornerCurve: ns_string!("continuous")];
                 let _: () = msg_send![layer, setMasksToBounds: true];
+                apply_diagonal_glass_rim(layer, content_rect, GLASS_CORNER_RADIUS, false);
             }
             let effect_as_view: &NSView = &effect_view;
             panel.setContentView(Some(effect_as_view));
@@ -244,7 +408,7 @@ impl MacOsPlatformWindow {
             return;
         };
         unsafe {
-            match theme {
+            let is_light = match theme {
                 "dark_hud" => {
                     let name = ns_string!("NSAppearanceNameVibrantDark");
                     let app = NSAppearance::appearanceNamed(name);
@@ -252,8 +416,9 @@ impl MacOsPlatformWindow {
                     if let Some(cv) = panel.contentView() {
                         let ev: &NSVisualEffectView =
                             &*(Retained::as_ptr(&cv) as *const NSVisualEffectView);
-                        ev.setMaterial(NSVisualEffectMaterial::HUDWindow);
+                        ev.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
                     }
+                    false
                 }
                 "light_popover" => {
                     let name = ns_string!("NSAppearanceNameVibrantLight");
@@ -262,16 +427,38 @@ impl MacOsPlatformWindow {
                     if let Some(cv) = panel.contentView() {
                         let ev: &NSVisualEffectView =
                             &*(Retained::as_ptr(&cv) as *const NSVisualEffectView);
-                        ev.setMaterial(NSVisualEffectMaterial::Popover);
+                        ev.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
                     }
+                    true
                 }
                 _ => {
                     panel.setAppearance(None);
                     if let Some(cv) = panel.contentView() {
                         let ev: &NSVisualEffectView =
                             &*(Retained::as_ptr(&cv) as *const NSVisualEffectView);
-                        ev.setMaterial(NSVisualEffectMaterial::Popover);
+                        ev.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
                     }
+                    false
+                }
+            };
+            if let Some(cv) = panel.contentView() {
+                let layer: Option<Retained<AnyObject>> = msg_send_id![&*cv, layer];
+                if let Some(ref layer) = layer {
+                    apply_diagonal_glass_rim(layer, cv.bounds(), GLASS_CORNER_RADIUS, is_light);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn refresh_root_glass_rim(&self, is_light: bool) {
+        let Some(panel) = self.panel() else {
+            return;
+        };
+        unsafe {
+            if let Some(cv) = panel.contentView() {
+                let layer: Option<Retained<AnyObject>> = msg_send_id![&*cv, layer];
+                if let Some(ref layer) = layer {
+                    apply_diagonal_glass_rim(layer, cv.bounds(), GLASS_CORNER_RADIUS, is_light);
                 }
             }
         }

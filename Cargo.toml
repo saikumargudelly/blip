@@ -1,6 +1,6 @@
 [package]
 name = "blip"
-version = "0.2.6"
+version = "0.2.8"
 edition = "2021"
 description = "Ultra-lightweight keyboard-driven clipboard manager and LAN sync utility"
 
@@ -96,7 +96,7 @@ windows = { version = "0.57", features = [
 [package.metadata.bundle]
 name = "Blip"
 identifier = "com.blip.app"
-version = "0.2.6"
+version = "0.2.8"
 icon = ["packaging/blip.icns"]
 short_description = "Ultra-lightweight keyboard-driven clipboard manager and LAN sync utility"
 
