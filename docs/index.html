@@ -22,15 +22,34 @@
     :root {
       --bg: #ffffff;
       --bg-alt: #f7f9fc;
+      --card-bg: #ffffff;
       --ink: #20313c;
       --body: #4a5568;
       --muted: #6b7280;
       --border: #e5e7eb;
+      --kbd-bg: #f7f9fc;
+      --kbd-border: #d1d5db;
       --accent: #2a42fb;
       --accent-hover: #1e33d8;
+      --outline-hover: #f0f3ff;
       --sans: "Lato", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
       --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
       --maxw: 1080px;
+    }
+
+    [data-theme="dark"] {
+      --bg: #111317;
+      --bg-alt: #16191f;
+      --card-bg: #1b1f27;
+      --ink: #eceff4;
+      --body: #b0b8c5;
+      --muted: #848d9b;
+      --border: #262b33;
+      --kbd-bg: #232832;
+      --kbd-border: #363d4a;
+      --accent: #4c6ef5;
+      --accent-hover: #5c7cfa;
+      --outline-hover: rgba(76, 110, 245, 0.12);
     }
 
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -88,6 +107,20 @@
       color: var(--body);
     }
     .nav-links a:hover { color: var(--accent); }
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-alt);
+      color: var(--body);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .theme-btn:hover { border-color: var(--muted); color: var(--ink); }
+    .theme-btn svg { width: 14px; height: 14px; }
 
     /* Hero */
     .hero {
@@ -150,12 +183,12 @@
     }
     .btn-primary:hover { background: var(--accent-hover); }
     .btn-outline {
-      background: #ffffff;
+      background: var(--card-bg);
       color: var(--accent);
       border-color: var(--accent);
     }
     .btn-outline:hover {
-      background: #f0f3ff;
+      background: var(--outline-hover);
     }
     .hero-note {
       font-size: 13px;
@@ -461,7 +494,7 @@
       overflow-x: auto;
       border: 1px solid var(--border);
       border-radius: 8px;
-      background: #ffffff;
+      background: var(--card-bg);
     }
     table {
       width: 100%;
@@ -483,8 +516,8 @@
     tr:last-child td { border-bottom: none; }
     kbd {
       display: inline-block;
-      background: var(--bg-alt);
-      border: 1px solid #d1d5db;
+      background: var(--kbd-bg);
+      border: 1px solid var(--kbd-border);
       border-bottom-width: 2px;
       border-radius: 4px;
       padding: 1px 6px;
@@ -493,7 +526,7 @@
     }
 
     .cmd-list {
-      background: #ffffff;
+      background: var(--card-bg);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 20px;
@@ -524,7 +557,7 @@
       gap: 24px;
     }
     .dl-card {
-      background: #ffffff;
+      background: var(--card-bg);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 28px;
@@ -570,8 +603,8 @@
       font-family: var(--mono);
       font-size: 11px;
       color: var(--body);
-      border: 1px solid #d1d5db;
-      background: #ffffff;
+      border: 1px solid var(--kbd-border);
+      background: var(--card-bg);
       padding: 3px 8px;
       border-radius: 4px;
       flex-shrink: 0;
@@ -606,7 +639,7 @@
       .dl-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 600px) {
-      .nav-links { display: none; }
+      .nav-links a { display: none; }
       .why-grid { grid-template-columns: 1fr; }
       .hero-actions .btn { width: 100%; }
     }
@@ -624,6 +657,7 @@
         <a href="#shortcuts">Shortcuts</a>
         <a href="#download">Download</a>
         <a href="https://github.com/saikumargudelly/blip">GitHub</a>
+        <button type="button" class="theme-btn" id="themeToggle" aria-label="Toggle dark and light theme">Dark</button>
       </div>
     </div>
   </nav>
@@ -1269,6 +1303,20 @@
             setTimeout(function () { copyBtn.textContent = "Copy"; }, 1600);
           });
         }
+      });
+
+      var themeToggle = document.getElementById("themeToggle");
+      function applyTheme(theme) {
+        document.documentElement.setAttribute("data-theme", theme);
+        themeToggle.textContent = theme === "dark" ? "Light" : "Dark";
+      }
+      var savedTheme = localStorage.getItem("blip-theme");
+      var initialTheme = savedTheme || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      applyTheme(initialTheme);
+      themeToggle.addEventListener("click", function () {
+        var next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        localStorage.setItem("blip-theme", next);
+        applyTheme(next);
       });
 
       render();
