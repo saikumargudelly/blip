@@ -35,7 +35,7 @@ use crate::macos_settings::{
     SettingsRefs,
 };
 use crate::paste::{clear_os_clipboard, ClipboardWriter};
-use crate::picker::{reclaim_idle_memory, PickerState};
+use crate::picker::{reclaim_idle_memory, PickerState, HISTORY_REVISION};
 use crate::platform::macos::{
     apply_diagonal_glass_rim, remove_diagonal_glass_rim, MacOsPlatformWindow,
 };
@@ -151,6 +151,7 @@ struct MacOsUiState {
     store: ClipboardStore,
     config: AppConfig,
     picker: PickerState,
+    last_loaded_revision: u64,
     pinned_hashes: HashSet<String>,
     glass_theme: String,
     hover_accordion: bool,
@@ -2127,7 +2128,7 @@ impl BlipAppKitController {
         let should_show = self.ivars().state.borrow().visibility.is_visible();
         let already_visible = self.ivars().state.borrow().panel_visible;
         if should_show && !already_visible {
-            let (platform, (w, h), search_ptr) = {
+            let ((platform, (w, h), search_ptr), needs_table_reload) = {
                 let mut st = self.ivars().state.borrow_mut();
                 st.cancel_pending_purge();
                 st.panel_visible = true;
@@ -2135,15 +2136,27 @@ impl BlipAppKitController {
                 st.hovered_row = None;
                 st.picker.set_selected(0);
                 let query = st.query.clone();
-                let MacOsUiState { picker, store, .. } = &mut *st;
-                let _ = picker.load_from_store(store, &query);
+                let current_rev = HISTORY_REVISION.load(Ordering::Acquire);
+                let skip_reload = query.trim().is_empty()
+                    && st.last_loaded_revision == current_rev
+                    && st.picker.has_entries();
+                if !skip_reload {
+                    let MacOsUiState { picker, store, .. } = &mut *st;
+                    let _ = picker.load_from_store(store, &query);
+                    st.last_loaded_revision = current_rev;
+                }
                 (
-                    Arc::clone(&st.platform),
-                    st.active_panel_size(),
-                    st.search_field_ptr,
+                    (
+                        Arc::clone(&st.platform),
+                        st.active_panel_size(),
+                        st.search_field_ptr,
+                    ),
+                    !skip_reload,
                 )
             };
-            MacOsUiState::reload_table_ui(&self.ivars().state);
+            if needs_table_reload {
+                MacOsUiState::reload_table_ui(&self.ivars().state);
+            }
             platform.show_near_cursor(w as f32, h as f32, 1.0);
             if search_ptr != 0 {
                 let sf = unsafe { &*(search_ptr as *const NSTextField) };
@@ -2162,6 +2175,7 @@ impl BlipAppKitController {
             let query = st.query.clone();
             let MacOsUiState { picker, store, .. } = &mut *st;
             let _ = picker.load_from_store(store, &query);
+            st.last_loaded_revision = HISTORY_REVISION.load(Ordering::Acquire);
             st.panel_visible
                 .then(|| (Arc::clone(&st.platform), st.active_panel_size()))
         };
@@ -2914,6 +2928,7 @@ pub fn build_native_appkit_ui(
         store,
         config,
         picker,
+        last_loaded_revision: HISTORY_REVISION.load(Ordering::Acquire),
         pinned_hashes,
         glass_theme,
         hover_accordion,

@@ -149,21 +149,51 @@ pub(crate) unsafe fn apply_diagonal_glass_rim(
     if let Some(mask) = msg_send_id![grad, mask] {
         let mask: Retained<AnyObject> = mask;
         let _: () = msg_send![&mask, setFrame: bounds];
-        let inset = NSRect::new(
-            NSPoint::new(0.5, 0.5),
-            NSSize::new(
-                (bounds.size.width - 1.0).max(1.0),
-                (bounds.size.height - 1.0).max(1.0),
-            ),
-        );
-        let r = (radius - 0.5)
-            .max(1.0)
-            .min(inset.size.width * 0.5)
-            .min(inset.size.height * 0.5);
-        let path = CGPathCreateWithRoundedRect(inset, r, r, core::ptr::null());
-        if !path.is_null() {
-            let _: () = msg_send![&mask, setPath: path];
-            CGPathRelease(path);
+
+        let w_key = ns_string!("blip_rim_w");
+        let h_key = ns_string!("blip_rim_h");
+        let r_key = ns_string!("blip_rim_r");
+        let cached_w: Option<Retained<AnyObject>> = msg_send_id![&mask, valueForKey: w_key];
+        let cached_h: Option<Retained<AnyObject>> = msg_send_id![&mask, valueForKey: h_key];
+        let cached_r: Option<Retained<AnyObject>> = msg_send_id![&mask, valueForKey: r_key];
+        let path_matches = match (cached_w, cached_h, cached_r) {
+            (Some(w_obj), Some(h_obj), Some(r_obj)) => {
+                let cw: f64 = msg_send![&*w_obj, doubleValue];
+                let ch: f64 = msg_send![&*h_obj, doubleValue];
+                let cr: f64 = msg_send![&*r_obj, doubleValue];
+                (cw - bounds.size.width).abs() < 0.01
+                    && (ch - bounds.size.height).abs() < 0.01
+                    && (cr - radius).abs() < 0.01
+            }
+            _ => false,
+        };
+
+        if !path_matches {
+            let inset = NSRect::new(
+                NSPoint::new(0.5, 0.5),
+                NSSize::new(
+                    (bounds.size.width - 1.0).max(1.0),
+                    (bounds.size.height - 1.0).max(1.0),
+                ),
+            );
+            let r = (radius - 0.5)
+                .max(1.0)
+                .min(inset.size.width * 0.5)
+                .min(inset.size.height * 0.5);
+            let path = CGPathCreateWithRoundedRect(inset, r, r, core::ptr::null());
+            if !path.is_null() {
+                let _: () = msg_send![&mask, setPath: path];
+                CGPathRelease(path);
+                let nw: Retained<AnyObject> =
+                    msg_send_id![class!(NSNumber), numberWithDouble: bounds.size.width];
+                let nh: Retained<AnyObject> =
+                    msg_send_id![class!(NSNumber), numberWithDouble: bounds.size.height];
+                let nr: Retained<AnyObject> =
+                    msg_send_id![class!(NSNumber), numberWithDouble: radius];
+                let _: () = msg_send![&mask, setValue: &*nw, forKey: w_key];
+                let _: () = msg_send![&mask, setValue: &*nh, forKey: h_key];
+                let _: () = msg_send![&mask, setValue: &*nr, forKey: r_key];
+            }
         }
     }
 }

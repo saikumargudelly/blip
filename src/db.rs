@@ -327,6 +327,7 @@ impl ClipboardStore {
             )
             .map_err(|e| format!("failed to insert clipboard entry: {e}"))?;
 
+        crate::picker::bump_history_revision();
         Ok(InsertOutcome::Inserted)
     }
 
@@ -451,6 +452,7 @@ impl ClipboardStore {
             .map_err(|e| format!("failed to upsert entry_images: {e}"))?;
 
         self.enforce_image_budget(entry_id)?;
+        crate::picker::bump_history_revision();
         Ok(InsertOutcome::Inserted)
     }
 
@@ -534,6 +536,9 @@ impl ClipboardStore {
             .conn
             .execute("DELETE FROM entries WHERE id = ?1", params![id])
             .map_err(|e| format!("delete failed: {e}"))?;
+        if rows > 0 {
+            crate::picker::bump_history_revision();
+        }
         Ok(rows > 0)
     }
 
@@ -543,6 +548,7 @@ impl ClipboardStore {
             .execute("DELETE FROM entries", [])
             .map_err(|e| format!("clear_all failed: {e}"))?;
         let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+        crate::picker::bump_history_revision();
         Ok(())
     }
 
@@ -716,6 +722,9 @@ impl ClipboardStore {
                 params![peer_id],
             )
             .map_err(|e| format!("failed to remove trusted peer: {e}"))?;
+        if rows > 0 {
+            crate::picker::bump_history_revision();
+        }
         Ok(rows > 0)
     }
 

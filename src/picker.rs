@@ -1,7 +1,16 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::db::{ClipboardEntry, ClipboardStore, SearchMode, MAX_HISTORY_ITEMS};
+
+/// Monotonic revision counter incremented whenever clipboard history is mutated.
+pub static HISTORY_REVISION: AtomicU64 = AtomicU64::new(1);
+
+pub fn bump_history_revision() {
+    HISTORY_REVISION.fetch_add(1, Ordering::Release);
+}
 
 /// In-memory cache of the bounded clipboard history paired with `nucleo-matcher`
 /// fuzzy/exact/prefix filtering and keyboard selection state (zero SQLite queries per keystroke).
@@ -40,6 +49,10 @@ impl PickerState {
 
     pub fn set_history_limit(&mut self, limit: usize) {
         self.history_limit = limit.max(1);
+    }
+
+    pub fn has_entries(&self) -> bool {
+        !self.entries.is_empty()
     }
 
     /// Releases cached entries and `nucleo-matcher` slab memory when the panel hides.
