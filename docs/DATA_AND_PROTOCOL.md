@@ -67,9 +67,12 @@ erDiagram
 
 ## Part B — Zero-Cloud LAN Sync Wire Protocol (`src/sync/mod.rs`)
 
-### 1. Discovery Layer
-- **mDNS:** Advertises `_blip-sync._tcp.local.` via `mdns-sd`.
-- **UDP Pinhole Beacons (Port `4243`):**
+### 1. Discovery Layer (Active Pairing Mode Only)
+- **Three-State Lifecycle:**
+  1. **Dormant / Local Only:** No mDNS or UDP `:4243` beacon tasks run; only `TcpListener::accept().await` is parked.
+  2. **Active Pairing Mode (`ActiveDiscovery`):** Starts mDNS (`_blip-sync._tcp.local.` via `mdns-sd`) and UDP `:4243` beacons when `/pair` or Settings → Devices opens, shutting down on pairing success or after a `60s` inactivity timeout.
+  3. **Paired & Event-Driven:** Outbound `Noise_XX` clip delivery is triggered on-demand via `tokio::sync::mpsc`, retrying unreachable peers with bounded exponential backoff (`5s` -> `30s` -> `2m`, max `3` attempts).
+- **UDP Pinhole Beacons (Port `4243`, while `ActiveDiscovery` is active):**
   - Broadcasts `BEACON|<peer_id>|<display_name>|<tcp_port>` to `255.255.255.255:4243` every `1.5s` (backing off to `~6s` after `20` empty probes with no peers).
   - Receivers reply directly to the sender's `SocketAddr` with `BEACON_ACK|<peer_id>|<display_name>|<tcp_port>` (stateful firewall pinhole reply, never echoed on `BEACON_ACK`).
 

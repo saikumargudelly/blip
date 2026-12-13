@@ -57,7 +57,7 @@ flowchart LR
 
 ### macOS (`src/macos_ui.rs`, `src/macos_settings.rs`)
 - **Non-Activating Panel:** Subclasses `NSPanel` (`Borderless | NonactivatingPanel | Resizable`) with `canBecomeKeyWindow = true` and `canBecomeMainWindow = false` so search input works without stealing focus from the active app.
-- **`NSTableView` Cell Pooling:** `build_row_view` reuses cells via `makeViewWithIdentifier:owner:` (`"blip_row"`), restricts `setWantsLayer(true)` to expanded/selected rows, and uses static `ns_string!` literals for badges and shortcuts.
+- **`NSTableView` Cell Pooling & UI Caching:** `build_row_view` reuses cells via `makeViewWithIdentifier:owner:` (`"blip_row"`), restricts `setWantsLayer(true)` to expanded/selected rows, uses static `ns_string!` literals for badges and shortcuts, caches `CAShapeLayer` squircle mask paths across frames, and skips SQLite reloads when `HISTORY_REVISION` is unchanged.
 - **Lazy Settings:** `SettingsRefs` starts empty; the 4-tab `NSStackView` tree is built only when Settings opens and torn down (`removeFromSuperview()` + `Retained::from_raw` release) on exit or panel hide.
 - **Bounded Thumbnail Cache:** 20-item LRU cache of `<= 200 px` `NSImage` thumbnails decoded inside `objc2::rc::autoreleasepool` and cleared on hide.
 
@@ -72,4 +72,7 @@ flowchart LR
 
 ### Adaptive Backoff
 - **macOS Watcher (`src/watcher/macos.rs`):** Polls `changeCount` every `250 ms` (`MACOS_POLL_ACTIVE`), backing off to `750 ms` (`MACOS_POLL_IDLE`) after `40` unchanged polls.
-- **UDP Discovery (`src/sync/mod.rs`):** Broadcasts every `1.5s`, backing off to `~6s` after `20` empty probes when no peers are nearby.
+- **Event-Driven LAN Sync (`src/sync/mod.rs`):**
+  - **State 1 — Dormant / Local Only:** No repeating timers, mDNS advertiser/browser, or UDP `:4243` beacon broadcaster; parks only on `TcpListener::accept().await`.
+  - **State 2 — Active Pairing Mode (`ActiveDiscovery`):** Starts mDNS + UDP `:4243` beacons (`1.5s` -> `~6s` after `20` empty probes) only when `/pair` or Settings → Devices opens, shutting down on pairing success or after a `60s` inactivity timeout.
+  - **State 3 — Paired & Event-Driven:** Outbound `Noise_XX` clip delivery is triggered via `tokio::sync::mpsc` on new local text clips, with bounded exponential backoff (`5s` -> `30s` -> `2m`, max `3` attempts) for unreachable peers.
