@@ -3,33 +3,33 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Blip — Native Clipboard Manager &amp; Encrypted LAN Sync</title>
+  <title>Blip — Clipboard Manager &amp; LAN Sync</title>
   <meta
     name="description"
-    content="Blip is a keyboard-driven Rust clipboard manager for macOS and Windows with native AppKit/egui UI, image history on macOS, and zero-cloud encrypted LAN sync."
+    content="Clipboard manager for macOS and Windows which does one job - keep your copy history at hand and sync it over local Wi-Fi. Lightweight. Open source. No fluff."
   />
   <link rel="icon" type="image/svg+xml" href="blip-icon.svg" />
-  <meta property="og:title" content="Blip — Native Clipboard Manager & LAN Sync" />
+  <meta property="og:title" content="Blip — Clipboard Manager & LAN Sync" />
   <meta
     property="og:description"
-    content="Keyboard-first clipboard history in Rust for macOS and Windows. Local SQLite storage and zero-cloud SPAKE2 + Noise_XX LAN sync."
+    content="Lightweight, keyboard-first clipboard history in Rust for macOS and Windows with zero-cloud SPAKE2 + Noise_XX LAN sync."
   />
   <meta property="og:type" content="website" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700;900&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --bg: #0d0f12;
-      --bg-elev: #14171c;
-      --bg-code: #0a0c0f;
-      --panel-bg: #181b21;
-      --border: rgba(255, 255, 255, 0.08);
-      --border-strong: rgba(255, 255, 255, 0.16);
-      --text: #eceff4;
-      --muted: #9aa3b2;
-      --dim: #6c7586;
-      --accent: #60a5fa;
-      --green: #34d399;
+      --bg: #ffffff;
+      --bg-alt: #f7f9fc;
+      --ink: #20313c;
+      --body: #4a5568;
+      --muted: #6b7280;
+      --border: #e5e7eb;
+      --accent: #2a42fb;
+      --accent-hover: #1e33d8;
+      --sans: "Lato", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
       --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
       --maxw: 1080px;
     }
 
@@ -37,12 +37,11 @@
     html { scroll-behavior: smooth; }
     body {
       font-family: var(--sans);
-      font-size: 15px;
-      background-color: var(--bg);
-      color: var(--text);
+      font-size: 16px;
       line-height: 1.6;
+      color: var(--ink);
+      background: var(--bg);
       -webkit-font-smoothing: antialiased;
-      overflow-x: hidden;
     }
 
     a { color: inherit; text-decoration: none; }
@@ -58,181 +57,153 @@
 
     /* Top bar */
     .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 50;
-      background: rgba(13, 15, 18, 0.96);
       border-bottom: 1px solid var(--border);
+      background: var(--bg);
     }
     .topbar-inner {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 56px;
+      height: 60px;
       gap: 16px;
     }
     .brand {
       display: inline-flex;
       align-items: center;
       gap: 10px;
-      font-weight: 600;
-      font-size: 16px;
-      letter-spacing: -0.01em;
-      flex-shrink: 0;
+      font-weight: 700;
+      font-size: 18px;
+      color: var(--ink);
     }
     .brand img {
-      width: 22px;
-      height: 22px;
-      border-radius: 5px;
-    }
-    .brand-tag {
-      font-family: var(--mono);
-      font-size: 11px;
-      font-weight: 500;
-      color: var(--dim);
-      border: 1px solid var(--border);
-      padding: 1px 6px;
-      border-radius: 4px;
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
     }
     .nav-links {
       display: flex;
       align-items: center;
       gap: 24px;
-      font-size: 14px;
-      color: var(--muted);
+      font-size: 15px;
+      color: var(--body);
     }
-    .nav-links a:hover { color: var(--text); }
-    .nav-cta {
-      display: inline-flex;
-      align-items: center;
-      padding: 6px 12px;
-      border-radius: 6px;
-      background: var(--text);
-      color: var(--bg);
-      font-weight: 600;
-      font-size: 13px;
-      white-space: nowrap;
-    }
-    .nav-cta:hover { opacity: 0.9; }
+    .nav-links a:hover { color: var(--accent); }
 
-    /* Hero split */
+    /* Hero */
     .hero {
-      padding: 64px 0 72px;
+      padding: 64px 0 76px;
       border-bottom: 1px solid var(--border);
     }
     .hero-grid {
       display: grid;
-      grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
       gap: 48px;
       align-items: center;
     }
-    .hero-meta {
-      font-family: var(--mono);
-      font-size: 13px;
-      color: var(--muted);
-      margin-bottom: 12px;
+    .hero-logo {
+      width: 56px;
+      height: 56px;
+      border-radius: 13px;
+      margin-bottom: 18px;
+      box-shadow: 0 8px 20px -6px rgba(42, 66, 251, 0.25);
     }
     h1 {
-      font-size: clamp(32px, 4.2vw, 46px);
-      font-weight: 700;
-      letter-spacing: -0.025em;
-      line-height: 1.12;
+      font-size: 44px;
+      font-weight: 900;
+      color: var(--accent);
+      line-height: 1.1;
       margin-bottom: 16px;
     }
     .hero-lead {
-      color: var(--muted);
-      font-size: 16px;
-      max-width: 50ch;
-      margin-bottom: 24px;
+      font-size: 18px;
+      color: var(--body);
+      margin-bottom: 12px;
+      max-width: 44ch;
+    }
+    .hero-sub {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 28px;
     }
     .hero-actions {
       display: flex;
       flex-wrap: wrap;
-      gap: 10px;
-      margin-bottom: 24px;
+      gap: 12px;
+      margin-bottom: 12px;
     }
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 8px;
-      height: 40px;
-      padding: 0 16px;
+      padding: 12px 22px;
       border-radius: 6px;
-      font-size: 14px;
-      font-weight: 600;
-      border: 1px solid transparent;
-      transition: background 0.15s ease, border-color 0.15s ease;
+      font-size: 15px;
+      font-weight: 700;
+      border: 1.5px solid transparent;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
     }
-    .btn:active { transform: translateY(1px); }
     .btn-primary {
-      background: var(--text);
-      color: var(--bg);
+      background: var(--accent);
+      color: #ffffff;
     }
-    .btn-primary:hover { background: #ffffff; }
+    .btn-primary:hover { background: var(--accent-hover); }
     .btn-outline {
-      background: var(--bg-elev);
-      border-color: var(--border-strong);
-      color: var(--text);
+      background: #ffffff;
+      color: var(--accent);
+      border-color: var(--accent);
     }
-    .btn-outline:hover { border-color: rgba(255, 255, 255, 0.32); }
-
-    .spec-strip {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px 20px;
-      padding-top: 16px;
-      border-top: 1px solid var(--border);
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--dim);
+    .btn-outline:hover {
+      background: #f0f3ff;
     }
-    .spec-strip span strong {
+    .hero-note {
+      font-size: 13px;
       color: var(--muted);
-      font-weight: 600;
     }
 
-    /* Interactive Blip Popover Mock */
+    /* Interactive App Preview (Native Dark Popover floating on light page) */
     .demo-col {
       display: flex;
       flex-direction: column;
       align-items: center;
       gap: 10px;
-      min-width: 0;
     }
     .demo-caption {
       display: flex;
       align-items: center;
       justify-content: space-between;
       width: min(356px, 100%);
-      font-family: var(--mono);
       font-size: 12px;
-      color: var(--dim);
+      color: var(--muted);
     }
     .os-switch {
       display: inline-flex;
       border: 1px solid var(--border);
       border-radius: 6px;
       overflow: hidden;
-      background: var(--bg-elev);
+      background: var(--bg-alt);
     }
     .os-switch button {
       padding: 3px 10px;
       font-size: 12px;
+      font-weight: 700;
       color: var(--muted);
     }
     .os-switch button.active {
-      background: rgba(255, 255, 255, 0.12);
-      color: var(--text);
+      background: var(--ink);
+      color: #ffffff;
     }
 
     .blip-win {
       width: min(356px, 100%);
       border-radius: 12px;
-      background: var(--panel-bg);
-      border: 1px solid var(--border-strong);
-      box-shadow: 0 20px 44px -16px rgba(0, 0, 0, 0.72);
+      background: #1b1e24;
+      color: #f3f4f6;
+      border: 1px solid rgba(0, 0, 0, 0.25);
+      box-shadow: 0 24px 50px -12px rgba(15, 23, 42, 0.28);
       overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
       font-size: 13px;
     }
     .blip-win.win-mode {
@@ -244,30 +215,30 @@
       gap: 7px;
       height: 44px;
       padding: 0 10px;
-      border-bottom: 1px solid var(--border);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.09);
     }
     .blip-paperclip {
       width: 14px;
       height: 14px;
-      color: var(--muted);
+      color: #9ca3af;
       flex-shrink: 0;
     }
     .blip-wordmark {
       font-weight: 600;
       font-size: 13px;
-      color: var(--muted);
+      color: #9ca3af;
       flex-shrink: 0;
     }
     .blip-vsep {
       width: 1px;
       height: 14px;
-      background: var(--border);
+      background: rgba(255, 255, 255, 0.12);
       flex-shrink: 0;
     }
     .blip-search-ico {
       width: 14px;
       height: 14px;
-      color: var(--dim);
+      color: #6b7280;
       flex-shrink: 0;
     }
     .blip-input {
@@ -276,21 +247,20 @@
       background: transparent;
       border: none;
       outline: none;
-      color: var(--text);
-      font-family: var(--sans);
+      color: #f3f4f6;
       font-size: 13px;
     }
-    .blip-input::placeholder { color: var(--dim); }
+    .blip-input::placeholder { color: #6b7280; }
     .blip-head-btn {
       width: 24px;
       height: 24px;
       display: grid;
       place-items: center;
       border-radius: 5px;
-      color: var(--muted);
+      color: #9ca3af;
       flex-shrink: 0;
     }
-    .blip-head-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+    .blip-head-btn:hover { background: rgba(255, 255, 255, 0.08); color: #ffffff; }
     .blip-head-btn svg { width: 14px; height: 14px; }
 
     .blip-list {
@@ -304,13 +274,12 @@
       border-radius: 6px;
       padding: 0 8px;
       cursor: pointer;
-      transition: background 0.12s ease;
     }
     .blip-row:hover, .blip-row.selected {
-      background: rgba(255, 255, 255, 0.06);
+      background: rgba(255, 255, 255, 0.07);
     }
     .blip-row.expanded {
-      background: rgba(255, 255, 255, 0.085);
+      background: rgba(255, 255, 255, 0.1);
       padding-bottom: 8px;
     }
     .blip-row-top {
@@ -324,11 +293,9 @@
       width: 20px;
       height: 20px;
       border-radius: 4px;
-      background: #232832;
+      background: #2b313c;
       border: 1px solid rgba(255, 255, 255, 0.16);
       flex-shrink: 0;
-      display: grid;
-      place-items: center;
     }
     .blip-swatch {
       width: 10px;
@@ -343,18 +310,18 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      color: var(--text);
+      color: #f3f4f6;
       font-size: 13px;
     }
     .blip-row-tag {
       font-size: 10px;
-      color: var(--dim);
+      color: #6b7280;
       flex-shrink: 0;
     }
     .blip-row-peer {
       font-size: 10px;
-      color: var(--muted);
-      background: rgba(255, 255, 255, 0.07);
+      color: #d1d5db;
+      background: rgba(255, 255, 255, 0.08);
       padding: 1px 5px;
       border-radius: 4px;
       flex-shrink: 0;
@@ -362,14 +329,14 @@
     .blip-row-key {
       font-family: var(--mono);
       font-size: 11px;
-      color: var(--dim);
+      color: #6b7280;
       flex-shrink: 0;
     }
     .blip-row-details {
       display: none;
       margin-top: 4px;
       padding-top: 6px;
-      border-top: 1px solid rgba(255, 255, 255, 0.07);
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
     }
     .blip-row.expanded .blip-row-details {
       display: block;
@@ -378,13 +345,13 @@
       display: flex;
       justify-content: space-between;
       font-size: 11px;
-      color: var(--dim);
+      color: #9ca3af;
       margin-bottom: 5px;
     }
     .blip-body-pre {
       font-family: var(--mono);
       font-size: 11px;
-      color: var(--muted);
+      color: #d1d5db;
       white-space: pre-wrap;
       word-break: break-word;
       line-height: 1.45;
@@ -394,148 +361,99 @@
     .blip-img-preview {
       height: 64px;
       border-radius: 6px;
-      border: 1px solid var(--border);
-      background: #1f242d;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: #252a34;
       display: flex;
       align-items: center;
       justify-content: center;
       font-family: var(--mono);
       font-size: 11px;
-      color: var(--muted);
+      color: #d1d5db;
     }
     .blip-paste-hint {
       text-align: right;
       font-size: 10px;
-      color: var(--dim);
+      color: #9ca3af;
       margin-top: 5px;
     }
     .blip-empty {
       padding: 40px 16px;
       text-align: center;
-      color: var(--dim);
+      color: #9ca3af;
       font-size: 13px;
     }
     .blip-foot {
       height: 32px;
       padding: 0 12px;
-      border-top: 1px solid var(--border);
+      border-top: 1px solid rgba(255, 255, 255, 0.09);
       display: flex;
       align-items: center;
       justify-content: space-between;
       font-size: 11px;
-      color: var(--muted);
+      color: #9ca3af;
     }
     .blip-dot {
       display: inline-block;
       width: 6px;
       height: 6px;
       border-radius: 50%;
-      background: var(--green);
+      background: #34d399;
       margin-right: 6px;
       vertical-align: middle;
     }
     .blip-pair-link {
       font-size: 11px;
-      color: var(--muted);
+      color: #9ca3af;
     }
-    .blip-pair-link:hover { color: var(--text); }
+    .blip-pair-link:hover { color: #ffffff; }
 
     /* Sections */
     .sec {
-      padding: 64px 0;
+      padding: 68px 0;
       border-bottom: 1px solid var(--border);
     }
-    .sec-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-end;
-      flex-wrap: wrap;
-      gap: 16px;
-      margin-bottom: 28px;
+    .sec.alt {
+      background: var(--bg-alt);
     }
-    .sec-label {
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--dim);
-      margin-bottom: 6px;
-    }
-    h2 {
-      font-size: clamp(22px, 2.8vw, 28px);
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      line-height: 1.2;
-    }
-    .sec-note {
-      color: var(--muted);
-      font-size: 14px;
-      max-width: 44ch;
+    .sec-title {
+      text-align: center;
+      font-size: 32px;
+      font-weight: 900;
+      color: var(--ink);
+      margin-bottom: 44px;
     }
 
-    /* Architecture grid */
-    .bento {
+    /* Maccy-style 3-col Features ("Why?") */
+    .why-grid {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 16px;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 36px 32px;
     }
-    .tile {
-      background: var(--bg-elev);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 24px;
+    .why-item h3 {
       display: flex;
-      flex-direction: column;
+      align-items: center;
       gap: 10px;
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 10px;
     }
-    .tile-kicker {
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--dim);
+    .why-item svg {
+      width: 20px;
+      height: 20px;
+      color: var(--accent);
+      flex-shrink: 0;
     }
-    .tile h3 {
-      font-size: 17px;
-      font-weight: 600;
-      letter-spacing: -0.01em;
+    .why-item p {
+      font-size: 15px;
+      color: var(--body);
     }
-    .tile p {
-      color: var(--muted);
-      font-size: 14px;
-    }
-    .kv-list {
-      margin-top: auto;
-      padding-top: 12px;
-      border-top: 1px solid var(--border);
-      display: grid;
-      gap: 6px;
-      font-family: var(--mono);
-      font-size: 12px;
-    }
-    .kv-row {
-      display: flex;
-      justify-content: space-between;
-      gap: 12px;
-    }
-    .kv-row span:first-child { color: var(--dim); }
-    .kv-row span:last-child { color: var(--text); text-align: right; }
 
-    .proto-box {
-      margin-top: auto;
-      background: var(--bg-code);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 12px 14px;
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--text);
-      overflow-x: auto;
-      line-height: 1.6;
-    }
-    .proto-box .c { color: var(--dim); }
-
-    /* Shortcuts & commands split */
+    /* Shortcuts & Commands */
     .ref-grid {
       display: grid;
       grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.9fr);
-      gap: 16px;
+      gap: 24px;
       align-items: start;
     }
     .table-scroll {
@@ -543,7 +461,7 @@
       overflow-x: auto;
       border: 1px solid var(--border);
       border-radius: 8px;
-      background: var(--bg-elev);
+      background: #ffffff;
     }
     table {
       width: 100%;
@@ -552,83 +470,83 @@
     }
     th, td {
       text-align: left;
-      padding: 11px 16px;
+      padding: 12px 16px;
       border-bottom: 1px solid var(--border);
       font-size: 14px;
     }
     th {
-      font-family: var(--mono);
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--dim);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--muted);
+      background: var(--bg-alt);
     }
     tr:last-child td { border-bottom: none; }
     kbd {
       display: inline-block;
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid var(--border-strong);
+      background: var(--bg-alt);
+      border: 1px solid #d1d5db;
       border-bottom-width: 2px;
       border-radius: 4px;
       padding: 1px 6px;
       font-size: 12px;
-      color: var(--text);
+      color: var(--ink);
     }
 
     .cmd-list {
-      background: var(--bg-elev);
+      background: #ffffff;
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 18px;
+      padding: 20px;
       display: grid;
-      gap: 12px;
+      gap: 14px;
     }
     .cmd-item {
-      padding-bottom: 11px;
+      padding-bottom: 12px;
       border-bottom: 1px solid var(--border);
     }
     .cmd-item:last-child { padding-bottom: 0; border-bottom: none; }
     .cmd-item code {
       display: inline-block;
       color: var(--accent);
-      font-size: 13px;
+      font-weight: 700;
+      font-size: 14px;
       margin-bottom: 3px;
     }
     .cmd-item p {
-      font-size: 13px;
-      color: var(--muted);
+      font-size: 14px;
+      color: var(--body);
     }
 
     /* Download cards */
     .dl-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 16px;
+      gap: 24px;
     }
     .dl-card {
-      background: var(--bg-elev);
+      background: #ffffff;
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 24px;
+      padding: 28px;
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      gap: 16px;
     }
     .dl-top {
       display: flex;
       justify-content: space-between;
       align-items: baseline;
       gap: 12px;
-      flex-wrap: wrap;
     }
-    .dl-top h3 { font-size: 17px; font-weight: 600; }
+    .dl-top h3 { font-size: 20px; font-weight: 700; }
     .dl-arch {
       font-family: var(--mono);
       font-size: 12px;
-      color: var(--dim);
+      color: var(--muted);
     }
     .dl-steps {
       padding-left: 18px;
-      color: var(--muted);
+      color: var(--body);
       font-size: 14px;
       display: grid;
       gap: 8px;
@@ -638,33 +556,34 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      background: var(--bg-code);
+      background: var(--bg-alt);
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 8px 10px;
       margin-top: 6px;
       font-family: var(--mono);
       font-size: 12px;
-      color: var(--text);
+      color: var(--ink);
       overflow-x: auto;
     }
     .copy-cmd button {
       font-family: var(--mono);
       font-size: 11px;
-      color: var(--muted);
-      border: 1px solid var(--border);
+      color: var(--body);
+      border: 1px solid #d1d5db;
+      background: #ffffff;
       padding: 3px 8px;
       border-radius: 4px;
       flex-shrink: 0;
     }
-    .copy-cmd button:hover { color: var(--text); border-color: var(--border-strong); }
+    .copy-cmd button:hover { border-color: var(--ink); color: var(--ink); }
     .dl-card .btn { margin-top: auto; width: 100%; }
 
     /* Footer */
     footer {
-      padding: 28px 0 40px;
-      color: var(--dim);
-      font-size: 13px;
+      padding: 32px 0 44px;
+      color: var(--muted);
+      font-size: 14px;
     }
     .foot-in {
       display: flex;
@@ -676,24 +595,20 @@
     .foot-links {
       display: flex;
       flex-wrap: wrap;
-      gap: 18px;
+      gap: 20px;
     }
-    .foot-links a:hover { color: var(--text); }
+    .foot-links a:hover { color: var(--accent); }
 
-    /* Responsive breakpoints */
-    @media (max-width: 960px) {
+    @media (max-width: 900px) {
       .hero-grid { grid-template-columns: 1fr; }
-      .demo-col { align-items: flex-start; }
-      .bento { grid-template-columns: 1fr; }
+      .why-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .ref-grid { grid-template-columns: 1fr; }
       .dl-grid { grid-template-columns: 1fr; }
     }
-    @media (max-width: 640px) {
-      .nav-links a:not(.nav-cta) { display: none; }
-      .demo-col { align-items: center; }
-      .hero-actions .btn { flex: 1 1 100%; }
-      .kv-row { flex-direction: column; gap: 2px; }
-      .kv-row span:last-child { text-align: left; }
+    @media (max-width: 600px) {
+      .nav-links { display: none; }
+      .why-grid { grid-template-columns: 1fr; }
+      .hero-actions .btn { width: 100%; }
     }
   </style>
 </head>
@@ -703,14 +618,12 @@
       <a class="brand" href="#top">
         <img src="blip-icon.svg" alt="Blip" />
         <span>Blip</span>
-        <span class="brand-tag">MIT</span>
       </a>
       <div class="nav-links">
-        <a href="#architecture">Architecture</a>
+        <a href="#why">Why?</a>
         <a href="#shortcuts">Shortcuts</a>
-        <a href="#download">Install</a>
+        <a href="#download">Download</a>
         <a href="https://github.com/saikumargudelly/blip">GitHub</a>
-        <a class="nav-cta" href="#download">Download</a>
       </div>
     </div>
   </nav>
@@ -719,26 +632,22 @@
     <section class="hero" id="top">
       <div class="wrap hero-grid">
         <div>
-          <div class="hero-meta">Rust · macOS AppKit &amp; Windows egui</div>
-          <h1>Clipboard history and local sync, without a browser engine.</h1>
+          <img class="hero-logo" src="blip-icon.svg" alt="Blip logo" />
+          <h1>Blip</h1>
           <p class="hero-lead">
-            Blip stays out of sight until you press your global shortcut, lets you filter past clips by keyboard, and syncs new text between your Mac and Windows PC directly over Wi-Fi.
+            Clipboard manager for macOS and Windows which does one job — keep your copy history at hand and sync it over local Wi-Fi. Period.
           </p>
+          <p class="hero-sub">Lightweight. Open source. No fluff.</p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="#download">Download Blip</a>
-            <a class="btn btn-outline" href="https://github.com/saikumargudelly/blip">Source on GitHub</a>
+            <a class="btn btn-primary" href="https://github.com/saikumargudelly/blip/releases/latest/download/Blip-macos-aarch64.dmg" download>Download for macOS</a>
+            <a class="btn btn-outline" href="https://github.com/saikumargudelly/blip/releases/latest/download/blip.exe" download>Download for Windows</a>
           </div>
-          <div class="spec-strip">
-            <span><strong>macOS:</strong> AppKit NSPanel (~24 MB)</span>
-            <span><strong>Windows:</strong> egui + glow</span>
-            <span><strong>Storage:</strong> Local SQLite WAL</span>
-            <span><strong>Sync:</strong> SPAKE2 + Noise_XX</span>
-          </div>
+          <p class="hero-note">Requires macOS 13+ (Apple Silicon) or Windows 10/11 · MIT License</p>
         </div>
 
         <div class="demo-col">
           <div class="demo-caption">
-            <span>Interactive preview — type or hover</span>
+            <span>Interactive preview — type, click, or use arrows</span>
             <div class="os-switch" role="group" aria-label="Platform preview">
               <button type="button" class="active" data-os="mac">macOS</button>
               <button type="button" data-os="win">Windows</button>
@@ -756,7 +665,7 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
               </button>
               <button type="button" class="blip-head-btn" id="demoGear" title="Settings (⌘,)">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
               </button>
             </div>
             <div class="blip-list" id="demoList"></div>
@@ -769,86 +678,64 @@
       </div>
     </section>
 
-    <section class="sec" id="architecture">
+    <section class="sec alt" id="why">
       <div class="wrap">
-        <div class="sec-head">
-          <div>
-            <div class="sec-label">Architecture</div>
-            <h2>Built around OS primitives, not Electron.</h2>
+        <h2 class="sec-title">Why?</h2>
+        <div class="why-grid">
+          <div class="why-item">
+            <h3>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+              No fluff
+            </h3>
+            <p>Blip does one job — keep your copy history and let you paste it fast. You won't be overloaded by accounts, cloud dashboards, or unnecessary bloat.</p>
           </div>
-          <p class="sec-note">
-            Every design choice targets low background overhead, instant keyboard summon, and zero external accounts.
-          </p>
-        </div>
 
-        <div class="bento">
-          <article class="tile span-7">
-            <div class="tile-kicker">01 · Window &amp; Focus</div>
-            <h3>Non-activating panel on Mac, focus restore on Windows.</h3>
-            <p>
-              On macOS, Blip subclasses <code>NSPanel</code> with <code>NonactivatingPanel</code> and <code>NSVisualEffectView</code> so typing into the search bar never steals focus from the app underneath. On Windows, it records the active <code>HWND</code>, runs DWM Acrylic over <code>egui</code> (<code>glow</code>), restores focus before injecting paste, and drains Shift/Alt/Win keys before sending <code>Cmd+V</code> or <code>Ctrl+V</code>.
-            </p>
-            <div class="kv-list">
-              <div class="kv-row"><span>macOS UI</span><span>AppKit NSPanel + NSTableView + NSStatusItem</span></div>
-              <div class="kv-row"><span>macOS Footprint</span><span>&lt; 40 MB physical (~24 MB measured)</span></div>
-              <div class="kv-row"><span>Idle Reclaim</span><span>Pooled rows, lazy Settings, 150 ms post-hide heap purge</span></div>
-              <div class="kv-row"><span>Windows UI</span><span>eframe 0.29 (glow) + DWM Acrylic</span></div>
-              <div class="kv-row"><span>Search Engine</span><span>nucleo-matcher (Fuzzy / Exact / Starts with)</span></div>
-            </div>
-          </article>
+          <div class="why-item">
+            <h3>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              Lightweight and fast
+            </h3>
+            <p>Written in Rust with SQLite WAL and <code>nucleo-matcher</code>. Blip uses ~24 MB idle RAM on macOS, purges row caches after hiding, and filters history instantaneously.</p>
+          </div>
 
-          <article class="tile span-5">
-            <div class="tile-kicker">02 · Images (macOS)</div>
-            <h3>Bounded SQLite blobs &amp; thumbnail LRU.</h3>
-            <p>
-              Copied PNG and TIFF screenshots are stored on macOS in a dedicated <code>entry_images</code> table with foreign-key cascade delete and SQLite incremental vacuum. List rows decode strictly from <code>&le; 200 px</code> thumbnails inside a 20-item LRU cache cleared whenever the panel hides.
-            </p>
-            <div class="kv-list">
-              <div class="kv-row"><span>Per-image limit</span><span>5 MiB PNG</span></div>
-              <div class="kv-row"><span>Total image budget</span><span>100 MiB (FIFO eviction)</span></div>
-              <div class="kv-row"><span>Searchable by</span><span>"image", "png", or "WxH"</span></div>
-            </div>
-          </article>
+          <div class="why-item">
+            <h3>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/></svg>
+              Keyboard-first
+            </h3>
+            <p>Summon with your global hotkey, type to search, and hit <code>Enter</code> or <code>⌘1</code>–<code>⌘9</code> to paste directly into the active app without touching the mouse.</p>
+          </div>
 
-          <article class="tile span-5">
-            <div class="tile-kicker">03 · Privacy &amp; Filters</div>
-            <h3>Skips password managers by type, not guesswork.</h3>
-            <p>
-              Watchers inspect pasteboard metadata before reading strings or image payloads. Concealed, transient, auto-generated, and 1Password types are skipped while still advancing the pasteboard change counter. Blip's own pastes are suppressed for 500 ms so it never re-captures itself.
-            </p>
-            <div class="kv-list">
-              <div class="kv-row"><span>macOS markers</span><span>ConcealedType · Transient · AutoGenerated</span></div>
-              <div class="kv-row"><span>Windows markers</span><span>ExcludeClipboardContent · CanInclude</span></div>
-              <div class="kv-row"><span>Custom filter</span><span>User keyword ignore list</span></div>
-            </div>
-          </article>
+          <div class="why-item">
+            <h3>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              Secure and private
+            </h3>
+            <p>Everything stays in your local SQLite database. Concealed password-manager clips and sensitive types are skipped automatically before they ever hit disk or LAN.</p>
+          </div>
 
-          <article class="tile span-7">
-            <div class="tile-kicker">04 · Local Network Sync</div>
-            <h3>Zero-cloud P2P over mDNS, UDP beacons &amp; Noise_XX.</h3>
-            <p>
-              Devices on the same Wi-Fi discover each other via mDNS and UDP beacons (port 4243 with stateful pinhole replies). Tapping <strong>Pair Device</strong> exchanges keys using <code>SPAKE2</code> + <code>Ed25519</code> and syncs new text clips over encrypted <code>Noise_XX</code> TCP streams. Images remain local to the device that captured them.
-            </p>
-            <pre class="proto-box"><span class="c"># Automatic LAN discovery + 1-tap pairing</span>
-BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Noise_XX (Ed25519)
-<span class="c"># Note: allow blip.exe on Private networks in Windows Firewall for Mac &rarr; PC sync</span></pre>
-          </article>
+          <div class="why-item">
+            <h3>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+              Zero-cloud LAN sync
+            </h3>
+            <p>Sync text clips directly between your Mac and Windows PC over local Wi-Fi using mDNS discovery, a 6-digit SPAKE2 pairing PIN, and <code>Noise_XX</code> encryption.</p>
+          </div>
+
+          <div class="why-item">
+            <h3>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></svg>
+              Native
+            </h3>
+            <p>Built with native AppKit (<code>NSPanel</code> / <code>NSTableView</code>) on macOS with image history support, and <code>egui</code> with DWM Acrylic on Windows. No Electron.</p>
+          </div>
         </div>
       </div>
     </section>
 
     <section class="sec" id="shortcuts">
       <div class="wrap">
-        <div class="sec-head">
-          <div>
-            <div class="sec-label">Controls</div>
-            <h2>Keyboard shortcuts &amp; slash commands.</h2>
-          </div>
-          <p class="sec-note">
-            Rebind your summon hotkey in macOS Preferences (<code>⌘ + key</code>) or reset back to <code>⌘⌥V</code> at any time.
-          </p>
-        </div>
-
+        <h2 class="sec-title">Shortcuts &amp; Slash Commands</h2>
         <div class="ref-grid">
           <div class="table-scroll">
             <table>
@@ -861,39 +748,39 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
               </thead>
               <tbody>
                 <tr>
-                  <td>Summon / Hide Blip</td>
-                  <td><kbd>⌘</kbd> <kbd>⌥</kbd> <kbd>V</kbd></td>
-                  <td><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>V</kbd></td>
+                  <td>Toggle Blip panel</td>
+                  <td><kbd>⌥</kbd> + <kbd>V</kbd></td>
+                  <td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd></td>
                 </tr>
                 <tr>
-                  <td>Paste selected item</td>
-                  <td><kbd>Enter</kbd></td>
-                  <td><kbd>Enter</kbd></td>
-                </tr>
-                <tr>
-                  <td>Quick-paste items 1–9</td>
-                  <td><kbd>⌘</kbd> <kbd>1</kbd>–<kbd>9</kbd></td>
-                  <td><kbd>Ctrl</kbd> <kbd>1</kbd>–<kbd>9</kbd></td>
+                  <td>Quick paste item 1–9</td>
+                  <td><kbd>⌘</kbd> + <kbd>1</kbd>…<kbd>9</kbd></td>
+                  <td><kbd>Ctrl</kbd> + <kbd>1</kbd>…<kbd>9</kbd></td>
                 </tr>
                 <tr>
                   <td>Move selection</td>
-                  <td><kbd>↑</kbd> <kbd>↓</kbd> / <kbd>Ctrl</kbd> <kbd>P</kbd> <kbd>N</kbd></td>
-                  <td><kbd>↑</kbd> <kbd>↓</kbd> / <kbd>Ctrl</kbd> <kbd>P</kbd> <kbd>N</kbd></td>
+                  <td><kbd>↑</kbd> / <kbd>↓</kbd> or <kbd>Ctrl</kbd>+<kbd>N</kbd>/<kbd>P</kbd></td>
+                  <td><kbd>↑</kbd> / <kbd>↓</kbd> or <kbd>Ctrl</kbd>+<kbd>N</kbd>/<kbd>P</kbd></td>
                 </tr>
                 <tr>
-                  <td>Pin / unpin entry</td>
-                  <td><kbd>⌘</kbd> <kbd>P</kbd></td>
-                  <td>—</td>
+                  <td>Paste selected</td>
+                  <td><kbd>Return</kbd></td>
+                  <td><kbd>Enter</kbd></td>
                 </tr>
                 <tr>
-                  <td>Delete selected entry</td>
-                  <td><kbd>⌘</kbd> <kbd>⌫</kbd> / <kbd>⌥</kbd> <kbd>⌫</kbd></td>
-                  <td><kbd>Ctrl</kbd> <kbd>Delete</kbd></td>
+                  <td>Copy without pasting</td>
+                  <td><kbd>⌘</kbd> + <kbd>C</kbd></td>
+                  <td><kbd>Ctrl</kbd> + <kbd>C</kbd></td>
                 </tr>
                 <tr>
-                  <td>Open Preferences</td>
-                  <td><kbd>⌘</kbd> <kbd>,</kbd></td>
-                  <td><kbd>Ctrl</kbd> <kbd>,</kbd></td>
+                  <td>Delete entry</td>
+                  <td><kbd>⌘</kbd> + <kbd>⌫</kbd></td>
+                  <td><kbd>Ctrl</kbd> + <kbd>Del</kbd></td>
+                </tr>
+                <tr>
+                  <td>Open settings</td>
+                  <td><kbd>⌘</kbd> + <kbd>,</kbd></td>
+                  <td>Gear button</td>
                 </tr>
               </tbody>
             </table>
@@ -905,50 +792,41 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
               <p>Open a 60-second pairing window and generate a 6-digit SPAKE2 PIN.</p>
             </div>
             <div class="cmd-item">
-              <code>/pair &lt;ip&gt; &lt;pin&gt;</code>
-              <p>Pair manually by IP or discovered peer name when auto-discovery is blocked.</p>
+              <code>/pair &lt;PIN&gt;</code>
+              <p>Connect to a nearby peer displaying a 6-digit pairing PIN.</p>
             </div>
             <div class="cmd-item">
               <code>/peers</code>
-              <p>Inspect trusted peers paired with your local Ed25519 identity.</p>
+              <p>Inspect discovered and paired devices on the local network.</p>
             </div>
             <div class="cmd-item">
-              <code>/settings</code>
-              <p>Jump straight to General, Appearance, LAN Sync, or Storage preferences.</p>
+              <code>/unpair &lt;name&gt;</code>
+              <p>Revoke trust for a paired device by name or prefix.</p>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="sec" id="download">
+    <section class="sec alt" id="download">
       <div class="wrap">
-        <div class="sec-head">
-          <div>
-            <div class="sec-label">Download</div>
-            <h2>Install from GitHub Releases.</h2>
-          </div>
-          <p class="sec-note">
-            SHA-256 checksums are published alongside every macOS and Windows release binary.
-          </p>
-        </div>
-
+        <h2 class="sec-title">Download</h2>
         <div class="dl-grid">
           <div class="dl-card">
             <div class="dl-top">
               <h3>macOS</h3>
-              <span class="dl-arch">aarch64-apple-darwin · .dmg / .zip</span>
+              <span class="dl-arch">Apple Silicon · .dmg</span>
             </div>
             <ol class="dl-steps">
               <li>Download <code>Blip-macos-aarch64.dmg</code> and drag <strong>Blip.app</strong> to Applications.</li>
               <li>
-                Because Blip is ad-hoc signed without an Apple Developer ID, clear the quarantine flag once:
+                Remove the unsigned quarantine flag before first launch:
                 <div class="copy-cmd">
-                  <span id="xattrCmd">xattr -dr com.apple.quarantine /Applications/Blip.app</span>
+                  <span id="xattrCmd">xattr -cr /Applications/Blip.app</span>
                   <button type="button" id="copyBtn">Copy</button>
                 </div>
               </li>
-              <li>Grant <strong>Accessibility</strong> permission and allow the <strong>Local Network</strong> prompt on first run.</li>
+              <li>Grant <strong>Accessibility</strong> permission so <kbd>Return</kbd> can paste into the active app.</li>
             </ol>
             <a class="btn btn-primary" href="https://github.com/saikumargudelly/blip/releases/latest/download/Blip-macos-aarch64.dmg" download>Download Blip-macos-aarch64.dmg</a>
           </div>
@@ -956,12 +834,12 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
           <div class="dl-card">
             <div class="dl-top">
               <h3>Windows</h3>
-              <span class="dl-arch">x86_64-pc-windows-msvc · portable .exe</span>
+              <span class="dl-arch">x86_64 · portable .exe</span>
             </div>
             <ol class="dl-steps">
-              <li>Download <code>blip.exe</code> — runs standalone without an installer.</li>
-              <li>If SmartScreen warns on first run (unsigned binary), select <strong>More info &rarr; Run anyway</strong>.</li>
-              <li>Press <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>V</kbd> to summon Blip, and allow <code>blip.exe</code> on Private networks in Windows Firewall for LAN sync.</li>
+              <li>Download <code>blip.exe</code> and place it in any folder (no installer required).</li>
+              <li>Launch <code>blip.exe</code> — Blip runs in the system tray with DWM Acrylic styling.</li>
+              <li>Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> anywhere to toggle the history window.</li>
             </ol>
             <a class="btn btn-outline" href="https://github.com/saikumargudelly/blip/releases/latest/download/blip.exe" download>Download blip.exe</a>
           </div>
@@ -972,7 +850,7 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
 
   <footer>
     <div class="wrap foot-in">
-      <span>Blip · MIT License · Written in Rust</span>
+      <span>Blip — Open-source clipboard manager (MIT License)</span>
       <div class="foot-links">
         <a href="https://github.com/saikumargudelly/blip">Source</a>
         <a href="https://github.com/saikumargudelly/blip/releases">Releases</a>
@@ -987,40 +865,40 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
         {
           id: 1,
           isImage: true,
-          text: "Image · 1920×1080 PNG",
-          meta: "Image · 1920×1080",
+          text: "Image · 1920×1080",
+          meta: "Image · PNG",
           age: "just now",
           tag: "",
           peer: "",
-          body: "PNG screenshot · 200 px cached thumbnail · pastes public.png"
+          body: ""
         },
         {
           id: 2,
           text: "https://github.com/saikumargudelly/blip/releases",
-          meta: "URL",
+          meta: "Link",
           age: "2m ago",
-          tag: "URL",
-          peer: "",
+          tag: "",
+          peer: "From WIN-PC",
           body: "https://github.com/saikumargudelly/blip/releases"
         },
         {
           id: 3,
-          color: "#4F46E5",
-          text: "#4F46E5",
+          color: "#2a42fb",
+          text: "#2a42fb",
           meta: "Color",
           age: "5m ago",
           tag: "",
           peer: "",
-          body: "#4F46E5 · rgb(79, 70, 229)"
+          body: "#2a42fb"
         },
         {
           id: 4,
-          text: '{"service": "blip", "encryption": "Noise_XX"}',
-          meta: "JSON",
+          text: "SELECT id, content, pinned FROM entries ORDER BY created_at DESC LIMIT 50;",
+          meta: "Text",
           age: "9m ago",
-          tag: "JSON",
-          peer: "WIN-PC",
-          body: '{\n  "service": "blip",\n  "encryption": "Noise_XX"\n}'
+          tag: "",
+          peer: "",
+          body: "SELECT id, content, pinned FROM entries ORDER BY created_at DESC LIMIT 50;"
         },
         {
           id: 5,
@@ -1061,14 +939,14 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
 
         var t = document.createElement("div");
         t.style.fontWeight = "600";
-        t.style.color = "var(--text)";
+        t.style.color = "#f3f4f6";
         t.style.marginBottom = "4px";
         t.textContent = title;
         card.appendChild(t);
 
         var sub = document.createElement("div");
         sub.style.fontSize = "12px";
-        sub.style.color = "var(--muted)";
+        sub.style.color = "#9ca3af";
         sub.style.marginBottom = "8px";
         sub.textContent = subtitle;
         card.appendChild(sub);
@@ -1107,7 +985,7 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
         hdr.style.alignItems = "center";
         hdr.style.fontSize = "12px";
         hdr.style.fontWeight = "600";
-        hdr.style.color = "var(--text)";
+        hdr.style.color = "#f3f4f6";
         hdr.innerHTML = "<span>" + (os === "mac" ? "Settings" : "Blip Preferences") + "</span>";
         var back = document.createElement("button");
         back.type = "button";
@@ -1129,11 +1007,11 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
           row.style.padding = "7px 8px";
           var lbl = document.createElement("span");
           lbl.style.fontSize = "12px";
-          lbl.style.color = "var(--text)";
+          lbl.style.color = "#f3f4f6";
           lbl.textContent = label;
           var val = document.createElement("span");
           val.style.fontSize = "11px";
-          val.style.color = value ? "var(--accent, #6ea8fe)" : "var(--dim)";
+          val.style.color = value ? "#60a5fa" : "#6b7280";
           val.textContent = value ? "On" : "Off";
           row.appendChild(lbl);
           row.appendChild(val);
@@ -1156,7 +1034,7 @@ BEACON / BEACON_ACK (UDP :4243) &rarr; CONNECT_REQ &rarr; SPAKE2 PIN &rarr; Nois
 
         var info = document.createElement("div");
         info.style.fontSize = "11px";
-        info.style.color = "var(--dim)";
+        info.style.color = "#6b7280";
         info.style.padding = "4px 8px 0";
         info.textContent = os === "mac" ? "Shortcut: ⌥V · Glass theme: Dark" : "Shortcut: Ctrl+Shift+V · Tray mode";
         wrap.appendChild(info);
