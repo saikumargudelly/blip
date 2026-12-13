@@ -642,7 +642,7 @@
             <a class="btn btn-primary" href="https://github.com/saikumargudelly/blip/releases/latest/download/Blip-macos-aarch64.dmg" download>Download for macOS</a>
             <a class="btn btn-outline" href="https://github.com/saikumargudelly/blip/releases/latest/download/blip.exe" download>Download for Windows</a>
           </div>
-          <p class="hero-note">Requires macOS 13+ (Apple Silicon) or Windows 10/11 · MIT License</p>
+          <p class="hero-note">macOS 13+ (Apple Silicon) &amp; Windows 10/11 (x86_64) · MIT License</p>
         </div>
 
         <div class="demo-col">
@@ -695,7 +695,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
               Lightweight and fast
             </h3>
-            <p>Written in Rust with SQLite WAL and <code>nucleo-matcher</code>. Blip uses ~24 MB idle RAM on macOS, purges row caches after hiding, and filters history instantaneously.</p>
+            <p>Written in Rust with SQLite WAL and <code>nucleo-matcher</code>. Runs at ~24 MB idle RAM on macOS and ships as a single portable <code>.exe</code> on Windows with instant filtering.</p>
           </div>
 
           <div class="why-item">
@@ -703,7 +703,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/></svg>
               Keyboard-first
             </h3>
-            <p>Summon with your global hotkey, type to search, and hit <code>Enter</code> or <code>⌘1</code>–<code>⌘9</code> to paste directly into the active app without touching the mouse.</p>
+            <p>Summon with <kbd>⌥V</kbd> on macOS or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> on Windows, type to filter, and hit <kbd>Enter</kbd> or <kbd>⌘1</kbd>–<kbd>⌘9</kbd> / <kbd>Ctrl 1</kbd>–<kbd>9</kbd> to paste.</p>
           </div>
 
           <div class="why-item">
@@ -725,9 +725,9 @@
           <div class="why-item">
             <h3>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></svg>
-              Native
+              Native on macOS &amp; Windows
             </h3>
-            <p>Built with native AppKit (<code>NSPanel</code> / <code>NSTableView</code>) on macOS with image history support, and <code>egui</code> with DWM Acrylic on Windows. No Electron.</p>
+            <p>Uses AppKit (<code>NSPanel</code> / <code>NSTableView</code>) with image history on macOS, and <code>egui</code> (<code>glow</code>) with DWM Acrylic, tray lifecycle, and <code>HWND</code> focus restore on Windows.</p>
           </div>
         </div>
       </div>
@@ -927,6 +927,20 @@
       var resetBtn = document.getElementById("demoReset");
       var gearBtn = document.getElementById("demoGear");
 
+      function peerName() {
+        return os === "win" ? "MAC-PRO" : "WIN-PC";
+      }
+
+      function updateStatusText() {
+        if (!lanSyncEnabled) {
+          statusEl.innerHTML = '<i class="blip-dot" style="opacity:0.35"></i>Sync Off';
+        } else if (pairing) {
+          statusEl.innerHTML = '<i class="blip-dot"></i>Paired (' + peerName() + ')';
+        } else {
+          statusEl.innerHTML = '<i class="blip-dot"></i>1 Peer Nearby';
+        }
+      }
+
       function modKey(n) {
         return (os === "mac" ? "⌘" : "Ctrl ") + n;
       }
@@ -1024,9 +1038,7 @@
 
         addToggle("LAN Sync (SPAKE2 + Noise_XX)", lanSyncEnabled, function () {
           lanSyncEnabled = !lanSyncEnabled;
-          statusEl.innerHTML = lanSyncEnabled
-            ? (pairing ? '<i class="blip-dot"></i>Paired (WIN-PC)' : '<i class="blip-dot"></i>1 Peer Nearby')
-            : '<i class="blip-dot" style="opacity:0.35"></i>Sync Off';
+          updateStatusText();
         });
         addToggle("Auto-paste on Enter", autoPasteEnabled, function () {
           autoPasteEnabled = !autoPasteEnabled;
@@ -1054,10 +1066,10 @@
             "Pair New Device (SPAKE2)",
             "60-second pairing window active. Enter this PIN on your peer:",
             "PIN: 482-915  ·  Expires in 58s",
-            pairing ? "Connected to WIN-PC" : "Simulate Pair Complete",
+            pairing ? "Connected to " + peerName() : "Simulate Pair Complete",
             function () {
               pairing = true;
-              statusEl.innerHTML = '<i class="blip-dot"></i>Paired (WIN-PC)';
+              updateStatusText();
               pairBtn.textContent = "Connected";
               query = "";
               inputEl.value = "";
@@ -1131,7 +1143,7 @@
           if (item.peer) {
             var peer = document.createElement("span");
             peer.className = "blip-row-peer";
-            peer.textContent = item.peer;
+            peer.textContent = os === "win" ? "From MAC-PRO" : item.peer;
             top.appendChild(peer);
           }
           if (item.tag) {
@@ -1231,9 +1243,7 @@
 
       pairBtn.addEventListener("click", function () {
         pairing = !pairing;
-        statusEl.innerHTML = pairing
-          ? '<i class="blip-dot"></i>Paired (WIN-PC)'
-          : '<i class="blip-dot"></i>1 Peer Nearby';
+        updateStatusText();
         pairBtn.textContent = pairing ? "Connected" : "Pair Device";
       });
 
@@ -1245,6 +1255,7 @@
           });
           document.getElementById("demoWin").classList.toggle("win-mode", os === "win");
           expandedId = os === "mac" ? 1 : 2;
+          updateStatusText();
           render();
         });
       });
