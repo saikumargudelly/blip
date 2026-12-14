@@ -1,7 +1,7 @@
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
@@ -20,10 +20,8 @@ use crate::hotkey::{UiCommandSink, VisibilityState};
 
 use super::{clamp_origin_to_work_area, PlatformWindow, WorkArea};
 
+const KEY_RESIGN_TIMEOUT: Duration = Duration::from_millis(100);
 const GLASS_CORNER_RADIUS: f64 = 20.0;
-const RIM_RETINA_SCALE: f64 = 2.0;
-const MAX_RIM_CGIMAGE_CACHE: usize = 16;
-const CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -34,188 +32,10 @@ extern "C" {
         transform: *const c_void,
     ) -> *const c_void;
     fn CGPathRelease(path: *const c_void);
-    fn CGColorSpaceCreateDeviceRGB() -> *const c_void;
-    fn CGColorSpaceRelease(space: *const c_void);
-    fn CGGradientCreateWithColorComponents(
-        space: *const c_void,
-        components: *const f64,
-        locations: *const f64,
-        count: usize,
-    ) -> *const c_void;
-    fn CGGradientRelease(gradient: *const c_void);
-    fn CGBitmapContextCreate(
-        data: *mut c_void,
-        width: usize,
-        height: usize,
-        bits_per_component: usize,
-        bytes_per_row: usize,
-        space: *const c_void,
-        bitmap_info: u32,
-    ) -> *const c_void;
-    fn CGBitmapContextCreateImage(context: *const c_void) -> *const c_void;
-    fn CGContextRelease(c: *const c_void);
-    fn CGContextScaleCTM(c: *const c_void, sx: f64, sy: f64);
-    fn CGContextSetLineWidth(c: *const c_void, width: f64);
-    fn CGContextAddPath(c: *const c_void, path: *const c_void);
-    fn CGContextReplacePathWithStrokedPath(c: *const c_void);
-    fn CGContextClip(c: *const c_void);
-    fn CGContextDrawLinearGradient(
-        c: *const c_void,
-        gradient: *const c_void,
-        start_point: NSPoint,
-        end_point: NSPoint,
-        options: u32,
-    );
-    fn CGImageRelease(image: *const c_void);
 }
 
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RimCacheKey {
-    width_px: u32,
-    height_px: u32,
-    radius_px: u32,
-    is_dark_theme: bool,
-    is_accent: bool,
-}
-
-struct OwnedCgImage(*const c_void);
-
-impl Drop for OwnedCgImage {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CGImageRelease(self.0) };
-        }
-    }
-}
-
-thread_local! {
-    static RIM_CGIMAGE_CACHE: RefCell<Vec<(RimCacheKey, OwnedCgImage)>> =
-        const { RefCell::new(Vec::new()) };
-}
-
-unsafe fn render_diagonal_rim_cgimage(
-    width_pt: f64,
-    height_pt: f64,
-    radius_pt: f64,
-    is_light: bool,
-) -> *const c_void {
-    let width_px = (width_pt * RIM_RETINA_SCALE).round().max(4.0) as usize;
-    let height_px = (height_pt * RIM_RETINA_SCALE).round().max(4.0) as usize;
-    let space = CGColorSpaceCreateDeviceRGB();
-    if space.is_null() {
-        return core::ptr::null();
-    }
-    let ctx = CGBitmapContextCreate(
-        core::ptr::null_mut(),
-        width_px,
-        height_px,
-        8,
-        width_px * 4,
-        space,
-        CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
-    );
-    if ctx.is_null() {
-        CGColorSpaceRelease(space);
-        return core::ptr::null();
-    }
-
-    CGContextScaleCTM(ctx, RIM_RETINA_SCALE, RIM_RETINA_SCALE);
-
-    let inset = NSRect::new(
-        NSPoint::new(0.5, 0.5),
-        NSSize::new((width_pt - 1.0).max(1.0), (height_pt - 1.0).max(1.0)),
-    );
-    let r = (radius_pt - 0.5)
-        .max(1.0)
-        .min(inset.size.width * 0.5)
-        .min(inset.size.height * 0.5);
-    let path = CGPathCreateWithRoundedRect(inset, r, r, core::ptr::null());
-    if path.is_null() {
-        CGContextRelease(ctx);
-        CGColorSpaceRelease(space);
-        return core::ptr::null();
-    }
-
-    CGContextAddPath(ctx, path);
-    CGPathRelease(path);
-    CGContextSetLineWidth(ctx, 1.0);
-    CGContextReplacePathWithStrokedPath(ctx);
-    CGContextClip(ctx);
-
-    let components: [f64; 20] = if is_light {
-        [
-            1.0, 1.0, 1.0, 0.85, // 0.0
-            1.0, 1.0, 1.0, 0.25, // 0.26
-            0.0, 0.0, 0.0, 0.06, // 0.50
-            1.0, 1.0, 1.0, 0.20, // 0.74
-            1.0, 1.0, 1.0, 0.65, // 1.0
-        ]
-    } else {
-        [
-            1.0, 1.0, 1.0, 0.50, // 0.0
-            1.0, 1.0, 1.0, 0.10, // 0.26
-            1.0, 1.0, 1.0, 0.03, // 0.50
-            1.0, 1.0, 1.0, 0.08, // 0.74
-            1.0, 1.0, 1.0, 0.34, // 1.0
-        ]
-    };
-    let locations: [f64; 5] = [0.0, 0.26, 0.50, 0.74, 1.0];
-    let grad =
-        CGGradientCreateWithColorComponents(space, components.as_ptr(), locations.as_ptr(), 5);
-    if !grad.is_null() {
-        // kCGGradientDrawsBeforeStartLocation (1) | kCGGradientDrawsAfterEndLocation (2)
-        CGContextDrawLinearGradient(
-            ctx,
-            grad,
-            NSPoint::new(0.0, height_pt),
-            NSPoint::new(width_pt, 0.0),
-            3,
-        );
-        CGGradientRelease(grad);
-    }
-
-    let img = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    CGColorSpaceRelease(space);
-    img
-}
-
-unsafe fn cached_diagonal_rim_cgimage(
-    width_pt: f64,
-    height_pt: f64,
-    radius_pt: f64,
-    is_light: bool,
-    is_accent: bool,
-) -> *const c_void {
-    let key = RimCacheKey {
-        width_px: (width_pt * RIM_RETINA_SCALE).round().max(4.0) as u32,
-        height_px: (height_pt * RIM_RETINA_SCALE).round().max(4.0) as u32,
-        radius_px: (radius_pt * RIM_RETINA_SCALE).round().max(2.0) as u32,
-        is_dark_theme: !is_light,
-        is_accent,
-    };
-    RIM_CGIMAGE_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
-            let entry = cache.remove(pos);
-            let ptr = entry.1 .0;
-            cache.push(entry);
-            return ptr;
-        }
-        let img = render_diagonal_rim_cgimage(width_pt, height_pt, radius_pt, is_light);
-        if img.is_null() {
-            return core::ptr::null();
-        }
-        if cache.len() >= MAX_RIM_CGIMAGE_CACHE {
-            cache.remove(0);
-        }
-        cache.push((key, OwnedCgImage(img)));
-        img
-    })
-}
 
 pub(crate) unsafe fn apply_diagonal_glass_rim(
     layer: &AnyObject,
@@ -226,19 +46,12 @@ pub(crate) unsafe fn apply_diagonal_glass_rim(
     if bounds.size.width <= 2.0 || bounds.size.height <= 2.0 {
         return;
     }
-    let Some(ca_cls) = AnyClass::get("CALayer") else {
+    let Some(grad_cls) = AnyClass::get("CAGradientLayer") else {
         return;
     };
-    let cg_image = cached_diagonal_rim_cgimage(
-        bounds.size.width,
-        bounds.size.height,
-        radius,
-        is_light,
-        false,
-    );
-    if cg_image.is_null() {
+    let Some(shape_cls) = AnyClass::get("CAShapeLayer") else {
         return;
-    }
+    };
 
     let sublayers: Option<Retained<objc2_foundation::NSArray<AnyObject>>> =
         msg_send_id![layer, sublayers];
@@ -253,58 +66,146 @@ pub(crate) unsafe fn apply_diagonal_glass_rim(
         }
     }
 
-    let _owned_rim: Option<Retained<AnyObject>>;
-    let rim: &AnyObject = match existing {
+    let _owned_grad: Option<Retained<AnyObject>>;
+    let grad: &AnyObject = match existing {
         Some(ptr) => {
-            _owned_rim = None;
+            _owned_grad = None;
             &*ptr
         }
         None => {
-            let r_layer: Retained<AnyObject> = msg_send_id![ca_cls, layer];
-            let _: () = msg_send![&r_layer, setName: ns_string!("blip_glass_rim")];
-            // kCALayerWidthSizable (2) | kCALayerHeightSizable (16)
-            let _: () = msg_send![&r_layer, setAutoresizingMask: 18_u32];
-            let _: () = msg_send![layer, addSublayer: &*r_layer];
-            _owned_rim = Some(r_layer);
-            _owned_rim.as_deref().unwrap()
+            let g: Retained<AnyObject> = msg_send_id![grad_cls, layer];
+            let _: () = msg_send![&g, setName: ns_string!("blip_glass_rim")];
+            let _: () = msg_send![&g, setStartPoint: NSPoint::new(0.0, 1.0)];
+            let _: () = msg_send![&g, setEndPoint: NSPoint::new(1.0, 0.0)];
+
+            let n0: Retained<AnyObject> = msg_send_id![class!(NSNumber), numberWithDouble: 0.0_f64];
+            let n1: Retained<AnyObject> =
+                msg_send_id![class!(NSNumber), numberWithDouble: 0.26_f64];
+            let n2: Retained<AnyObject> =
+                msg_send_id![class!(NSNumber), numberWithDouble: 0.50_f64];
+            let n3: Retained<AnyObject> =
+                msg_send_id![class!(NSNumber), numberWithDouble: 0.74_f64];
+            let n4: Retained<AnyObject> = msg_send_id![class!(NSNumber), numberWithDouble: 1.0_f64];
+            let loc_arr: [*const AnyObject; 5] = [
+                Retained::as_ptr(&n0),
+                Retained::as_ptr(&n1),
+                Retained::as_ptr(&n2),
+                Retained::as_ptr(&n3),
+                Retained::as_ptr(&n4),
+            ];
+            let locs: Retained<AnyObject> = msg_send_id![
+                class!(NSArray),
+                arrayWithObjects: loc_arr.as_ptr(),
+                count: loc_arr.len()
+            ];
+            let _: () = msg_send![&g, setLocations: &*locs];
+
+            let mask: Retained<AnyObject> = msg_send_id![shape_cls, layer];
+            let clear_cg: *const AnyObject = msg_send![&NSColor::clearColor(), CGColor];
+            let white_cg: *const AnyObject = msg_send![&NSColor::whiteColor(), CGColor];
+            let _: () = msg_send![&mask, setFillColor: clear_cg];
+            let _: () = msg_send![&mask, setStrokeColor: white_cg];
+            let _: () = msg_send![&mask, setLineWidth: 1.0_f64];
+            let _: () = msg_send![&g, setMask: &*mask];
+            let _: () = msg_send![layer, addSublayer: &*g];
+            _owned_grad = Some(g);
+            _owned_grad.as_deref().unwrap()
         }
     };
 
-    let cur_hidden: Bool = msg_send![rim, isHidden];
-    let cur_contents: *const c_void = msg_send![rim, contents];
-    let cur_frame: NSRect = msg_send![rim, frame];
-    if !cur_hidden.as_bool()
-        && cur_contents == cg_image
-        && (cur_frame.size.width - bounds.size.width).abs() < 0.1
-        && (cur_frame.size.height - bounds.size.height).abs() < 0.1
-    {
-        return;
-    }
+    let colors_vec = if is_light {
+        [
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.85),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.25),
+            NSColor::colorWithCalibratedWhite_alpha(0.0, 0.06),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.20),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.65),
+        ]
+    } else {
+        [
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.50),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.10),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.03),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.08),
+            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.34),
+        ]
+    };
+    let cg_arr: [*const AnyObject; 5] = [
+        msg_send![&colors_vec[0], CGColor],
+        msg_send![&colors_vec[1], CGColor],
+        msg_send![&colors_vec[2], CGColor],
+        msg_send![&colors_vec[3], CGColor],
+        msg_send![&colors_vec[4], CGColor],
+    ];
+    let colors: Retained<AnyObject> = msg_send_id![
+        class!(NSArray),
+        arrayWithObjects: cg_arr.as_ptr(),
+        count: cg_arr.len()
+    ];
+    let _: () = msg_send![grad, setColors: &*colors];
+    let _: () = msg_send![grad, setFrame: bounds];
+    let _: () = msg_send![grad, setZPosition: 100.0_f64];
 
-    let _: () = msg_send![class!(CATransaction), begin];
-    let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
-    let _: () = msg_send![rim, setHidden: Bool::NO];
-    let _: () = msg_send![rim, setFrame: bounds];
-    let _: () = msg_send![rim, setZPosition: 100.0_f64];
-    let _: () = msg_send![rim, setContentsScale: RIM_RETINA_SCALE];
-    let _: () = msg_send![rim, setContents: cg_image];
-    let _: () = msg_send![class!(CATransaction), commit];
+    if let Some(mask) = msg_send_id![grad, mask] {
+        let mask: Retained<AnyObject> = mask;
+        let _: () = msg_send![&mask, setFrame: bounds];
+
+        let w_key = ns_string!("blip_rim_w");
+        let h_key = ns_string!("blip_rim_h");
+        let r_key = ns_string!("blip_rim_r");
+        let cached_w: Option<Retained<AnyObject>> = msg_send_id![&mask, valueForKey: w_key];
+        let cached_h: Option<Retained<AnyObject>> = msg_send_id![&mask, valueForKey: h_key];
+        let cached_r: Option<Retained<AnyObject>> = msg_send_id![&mask, valueForKey: r_key];
+        let path_matches = match (cached_w, cached_h, cached_r) {
+            (Some(w_obj), Some(h_obj), Some(r_obj)) => {
+                let cw: f64 = msg_send![&*w_obj, doubleValue];
+                let ch: f64 = msg_send![&*h_obj, doubleValue];
+                let cr: f64 = msg_send![&*r_obj, doubleValue];
+                (cw - bounds.size.width).abs() < 0.01
+                    && (ch - bounds.size.height).abs() < 0.01
+                    && (cr - radius).abs() < 0.01
+            }
+            _ => false,
+        };
+
+        if !path_matches {
+            let inset = NSRect::new(
+                NSPoint::new(0.5, 0.5),
+                NSSize::new(
+                    (bounds.size.width - 1.0).max(1.0),
+                    (bounds.size.height - 1.0).max(1.0),
+                ),
+            );
+            let r = (radius - 0.5)
+                .max(1.0)
+                .min(inset.size.width * 0.5)
+                .min(inset.size.height * 0.5);
+            let path = CGPathCreateWithRoundedRect(inset, r, r, core::ptr::null());
+            if !path.is_null() {
+                let _: () = msg_send![&mask, setPath: path];
+                CGPathRelease(path);
+                let nw: Retained<AnyObject> =
+                    msg_send_id![class!(NSNumber), numberWithDouble: bounds.size.width];
+                let nh: Retained<AnyObject> =
+                    msg_send_id![class!(NSNumber), numberWithDouble: bounds.size.height];
+                let nr: Retained<AnyObject> =
+                    msg_send_id![class!(NSNumber), numberWithDouble: radius];
+                let _: () = msg_send![&mask, setValue: &*nw, forKey: w_key];
+                let _: () = msg_send![&mask, setValue: &*nh, forKey: h_key];
+                let _: () = msg_send![&mask, setValue: &*nr, forKey: r_key];
+            }
+        }
+    }
 }
 
-pub(crate) unsafe fn hide_diagonal_glass_rim(layer: &AnyObject) {
+pub(crate) unsafe fn remove_diagonal_glass_rim(layer: &AnyObject) {
     let sublayers: Option<Retained<objc2_foundation::NSArray<AnyObject>>> =
         msg_send_id![layer, sublayers];
     if let Some(subs) = sublayers {
         for sub in subs.iter() {
             let name: Option<Retained<objc2_foundation::NSString>> = msg_send_id![sub, name];
             if name.as_deref() == Some(ns_string!("blip_glass_rim")) {
-                let hidden: Bool = msg_send![sub, isHidden];
-                if !hidden.as_bool() {
-                    let _: () = msg_send![class!(CATransaction), begin];
-                    let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
-                    let _: () = msg_send![sub, setHidden: Bool::YES];
-                    let _: () = msg_send![class!(CATransaction), commit];
-                }
+                let _: () = msg_send![sub, removeFromSuperlayer];
                 break;
             }
         }
@@ -477,7 +378,7 @@ impl MacOsPlatformWindow {
                 NSVisualEffectView::initWithFrame(mtm.alloc::<NSVisualEffectView>(), content_rect);
             effect_view.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
             effect_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-            effect_view.setState(NSVisualEffectState::Inactive);
+            effect_view.setState(NSVisualEffectState::Active);
             effect_view.setAutoresizingMask(
                 NSAutoresizingMaskOptions::NSViewWidthSizable
                     | NSAutoresizingMaskOptions::NSViewHeightSizable,
@@ -592,26 +493,6 @@ impl MacOsPlatformWindow {
             }
         }
     }
-
-    pub(crate) fn set_effect_active(&self, active: bool) {
-        let Some(panel) = self.panel() else {
-            return;
-        };
-        unsafe {
-            if let Some(cv) = panel.contentView() {
-                let is_vev: Bool = msg_send![&*cv, isKindOfClass: NSVisualEffectView::class()];
-                if is_vev.as_bool() {
-                    let ev: &NSVisualEffectView =
-                        &*(Retained::as_ptr(&cv) as *const NSVisualEffectView);
-                    ev.setState(if active {
-                        NSVisualEffectState::Active
-                    } else {
-                        NSVisualEffectState::Inactive
-                    });
-                }
-            }
-        }
-    }
 }
 
 impl PlatformWindow for MacOsPlatformWindow {
@@ -668,8 +549,7 @@ impl PlatformWindow for MacOsPlatformWindow {
             }
         }
 
-        // SAFETY: Non-activating summon: activate glass blur, bring panel to front, and make key.
-        self.set_effect_active(true);
+        // SAFETY: Non-activating summon: bring panel to front and make it key without activating NSApp.
         unsafe {
             panel.orderFrontRegardless();
             panel.makeKeyWindow();
@@ -707,18 +587,8 @@ impl PlatformWindow for MacOsPlatformWindow {
                 max_y: vf.origin.y + vf.size.height,
             };
             let (ox, oy) = clamp_origin_to_work_area(left_x, top_y - h, w, h, area);
-            if (frame.origin.x - ox).abs() <= 0.5
-                && (frame.origin.y - oy).abs() <= 0.5
-                && (frame.size.width - w).abs() <= 0.5
-                && (frame.size.height - h).abs() <= 0.5
-            {
-                return;
-            }
             panel.setFrame_display(NSRect::new(NSPoint::new(ox, oy), NSSize::new(w, h)), true);
         } else {
-            if (frame.size.width - w).abs() <= 0.5 && (frame.size.height - h).abs() <= 0.5 {
-                return;
-            }
             panel.setContentSize(NSSize::new(w, h));
         }
 
@@ -746,8 +616,12 @@ impl PlatformWindow for MacOsPlatformWindow {
         let Some(panel) = self.panel() else {
             return false;
         };
-        self.set_effect_active(false);
         panel.orderOut(None);
+
+        let deadline = Instant::now() + KEY_RESIGN_TIMEOUT;
+        while panel.isKeyWindow() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         crate::hotkey::release_idle_allocator_pages();
         !panel.isKeyWindow()
     }

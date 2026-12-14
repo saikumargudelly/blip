@@ -24,7 +24,7 @@ use objc2_foundation::{
     NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 
-use crate::classify::ContentBadge;
+use crate::classify::{classify_content, ContentBadge};
 use crate::db::{default_db_path, AppConfig, ClipboardStore, EntryOrigin};
 use crate::hotkey::{
     default_hotkey, format_hotkey_display, mac_keycode_to_code, parse_hotkey, serialize_hotkey,
@@ -37,7 +37,7 @@ use crate::macos_settings::{
 use crate::paste::{clear_os_clipboard, ClipboardWriter};
 use crate::picker::{reclaim_idle_memory, PickerState, HISTORY_REVISION};
 use crate::platform::macos::{
-    apply_diagonal_glass_rim, hide_diagonal_glass_rim, MacOsPlatformWindow,
+    apply_diagonal_glass_rim, remove_diagonal_glass_rim, MacOsPlatformWindow,
 };
 use crate::platform::PlatformWindow;
 use crate::sync::{parse_slash_command, SlashCommand, SyncHandle};
@@ -542,7 +542,6 @@ struct RowViewIvars {
     row_index: Cell<usize>,
     controller_ptr: Cell<usize>,
     tracking_ptr: Cell<usize>,
-    last_tracking_rect: Cell<NSRect>,
     actions_ptr: Cell<usize>,
     thumb_ptr: Cell<usize>,
     swatch_ptr: Cell<usize>,
@@ -633,16 +632,6 @@ declare_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            let bounds = self.bounds();
-            let prev_rect = self.ivars().last_tracking_rect.get();
-            if self.ivars().tracking_ptr.get() != 0
-                && (bounds.origin.x - prev_rect.origin.x).abs() < 0.1
-                && (bounds.origin.y - prev_rect.origin.y).abs() < 0.1
-                && (bounds.size.width - prev_rect.size.width).abs() < 0.1
-                && (bounds.size.height - prev_rect.size.height).abs() < 0.1
-            {
-                return;
-            }
             let prev = self.ivars().tracking_ptr.get();
             if prev != 0 {
                 let old_area = unsafe { &*(prev as *const NSTrackingArea) };
@@ -650,8 +639,9 @@ declare_class!(
                 let _ = unsafe { Retained::from_raw(prev as *mut NSTrackingArea) };
                 self.ivars().tracking_ptr.set(0);
             }
+            let bounds = self.bounds();
             let options = NSTrackingAreaOptions::NSTrackingMouseEnteredAndExited
-                | NSTrackingAreaOptions::NSTrackingActiveInKeyWindow
+                | NSTrackingAreaOptions::NSTrackingActiveAlways
                 | NSTrackingAreaOptions::NSTrackingInVisibleRect;
             let mtm = MainThreadMarker::from(self);
             let area = unsafe {
@@ -664,7 +654,6 @@ declare_class!(
                 )
             };
             unsafe { self.addTrackingArea(&area) };
-            self.ivars().last_tracking_rect.set(bounds);
             self.ivars()
                 .tracking_ptr
                 .set(Retained::into_raw(area) as usize);
@@ -686,29 +675,16 @@ declare_class!(
 
         #[method(mouseExited:)]
         fn mouse_exited(&self, event: &NSEvent) {
-            let win_pt = unsafe { event.locationInWindow() };
-            let local_pt = self.convertPoint_fromView(win_pt, None);
-            let bounds = self.bounds();
-            let inside = local_pt.x >= bounds.origin.x
-                && local_pt.x <= bounds.origin.x + bounds.size.width
-                && local_pt.y >= bounds.origin.y
-                && local_pt.y <= bounds.origin.y + bounds.size.height;
-            if inside {
-                return;
+            let act_ptr = self.ivars().actions_ptr.get();
+            if act_ptr != 0 {
+                let v = unsafe { &*(act_ptr as *const NSView) };
+                v.setHidden(true);
             }
             let ptr = self.ivars().controller_ptr.get();
-            let keep_actions = if ptr != 0 {
+            if ptr != 0 {
                 let ctrl = unsafe { &*(ptr as *const BlipAppKitController) };
-                ctrl.clear_hovered_row_if_outside(self.ivars().row_index.get(), win_pt)
-            } else {
-                false
-            };
-            if !keep_actions {
-                let act_ptr = self.ivars().actions_ptr.get();
-                if act_ptr != 0 {
-                    let v = unsafe { &*(act_ptr as *const NSView) };
-                    v.setHidden(true);
-                }
+                let win_pt = unsafe { event.locationInWindow() };
+                ctrl.clear_hovered_row_if_outside(self.ivars().row_index.get(), win_pt);
             }
         }
     }
@@ -726,7 +702,6 @@ impl BlipRowView {
             row_index: Cell::new(row),
             controller_ptr: Cell::new(controller_ptr),
             tracking_ptr: Cell::new(0),
-            last_tracking_rect: Cell::new(NSRect::ZERO),
             actions_ptr: Cell::new(0),
             thumb_ptr: Cell::new(0),
             swatch_ptr: Cell::new(0),
@@ -747,13 +722,6 @@ impl BlipRowView {
         let cell: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
         unsafe {
             let _: () = msg_send![&*cell, setIdentifier: ns_string!("blip_row")];
-            cell.setWantsLayer(true);
-            let layer: Option<Retained<AnyObject>> = msg_send_id![&*cell, layer];
-            if let Some(layer) = layer {
-                let _: () = msg_send![&layer, setCornerRadius: 12.0_f64];
-                let _: () = msg_send![&layer, setCornerCurve: ns_string!("continuous")];
-                let _: () = msg_send![&layer, setBorderWidth: 0.0_f64];
-            }
         }
 
         let lbl_col = unsafe { NSColor::labelColor() };
@@ -775,7 +743,6 @@ impl BlipRowView {
                 let _: () = msg_send![&layer, setCornerRadius: 4.0_f64];
                 let _: () = msg_send![&layer, setMasksToBounds: true];
             }
-            thumb_view.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinYMargin);
             thumb_view.setHidden(true);
             cell.addSubview(&thumb_view);
         }
@@ -795,7 +762,6 @@ impl BlipRowView {
             if let Some(layer) = layer {
                 let _: () = msg_send![&layer, setCornerRadius: 3.0_f64];
             }
-            swatch.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinYMargin);
             swatch.setHidden(true);
             cell.addSubview(&swatch);
         }
@@ -812,10 +778,7 @@ impl BlipRowView {
         );
         unsafe {
             hint_lbl.setAlignment(NSTextAlignment::Right);
-            hint_lbl.setAutoresizingMask(
-                NSAutoresizingMaskOptions::NSViewMinXMargin
-                    | NSAutoresizingMaskOptions::NSViewMinYMargin,
-            );
+            hint_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
             hint_lbl.setHidden(true);
             cell.addSubview(&hint_lbl);
         }
@@ -850,10 +813,7 @@ impl BlipRowView {
         unsafe {
             actions_view.addSubview(&pin_btn);
             actions_view.addSubview(&del_btn);
-            actions_view.setAutoresizingMask(
-                NSAutoresizingMaskOptions::NSViewMinXMargin
-                    | NSAutoresizingMaskOptions::NSViewMinYMargin,
-            );
+            actions_view.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
             actions_view.setHidden(true);
             cell.addSubview(&actions_view);
         }
@@ -877,10 +837,7 @@ impl BlipRowView {
         unsafe {
             pin_lbl.setStringValue(ns_string!("★"));
             pin_lbl.setAlignment(NSTextAlignment::Center);
-            pin_lbl.setAutoresizingMask(
-                NSAutoresizingMaskOptions::NSViewMinXMargin
-                    | NSAutoresizingMaskOptions::NSViewMinYMargin,
-            );
+            pin_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
             pin_lbl.setHidden(true);
             cell.addSubview(&pin_lbl);
         }
@@ -897,10 +854,7 @@ impl BlipRowView {
         );
         unsafe {
             tag_lbl.setAlignment(NSTextAlignment::Right);
-            tag_lbl.setAutoresizingMask(
-                NSAutoresizingMaskOptions::NSViewMinXMargin
-                    | NSAutoresizingMaskOptions::NSViewMinYMargin,
-            );
+            tag_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
             tag_lbl.setHidden(true);
             cell.addSubview(&tag_lbl);
         }
@@ -917,10 +871,7 @@ impl BlipRowView {
         );
         unsafe {
             dev_lbl.setAlignment(NSTextAlignment::Center);
-            dev_lbl.setAutoresizingMask(
-                NSAutoresizingMaskOptions::NSViewMinXMargin
-                    | NSAutoresizingMaskOptions::NSViewMinYMargin,
-            );
+            dev_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
             dev_lbl.setHidden(true);
             cell.addSubview(&dev_lbl);
         }
@@ -939,10 +890,7 @@ impl BlipRowView {
             if let Some(cell_obj) = preview_lbl.cell() {
                 let _: () = msg_send![&cell_obj, setLineBreakMode: 4_usize];
             }
-            preview_lbl.setAutoresizingMask(
-                NSAutoresizingMaskOptions::NSViewWidthSizable
-                    | NSAutoresizingMaskOptions::NSViewMinYMargin,
-            );
+            preview_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
             cell.addSubview(&preview_lbl);
         }
         cell.ivars()
@@ -956,11 +904,8 @@ impl BlipRowView {
             10.0,
             &sec_col,
         );
-        unsafe {
-            badge_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinYMargin);
-            badge_lbl.setHidden(true);
-            cell.addSubview(&badge_lbl);
-        }
+        badge_lbl.setHidden(true);
+        unsafe { cell.addSubview(&badge_lbl) };
         cell.ivars()
             .badge_lbl_ptr
             .set(Retained::as_ptr(&badge_lbl) as usize);
@@ -974,10 +919,7 @@ impl BlipRowView {
         );
         unsafe {
             age_lbl.setAlignment(NSTextAlignment::Right);
-            age_lbl.setAutoresizingMask(
-                NSAutoresizingMaskOptions::NSViewMinXMargin
-                    | NSAutoresizingMaskOptions::NSViewMinYMargin,
-            );
+            age_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
             age_lbl.setHidden(true);
             cell.addSubview(&age_lbl);
         }
@@ -993,10 +935,7 @@ impl BlipRowView {
         };
         unsafe {
             let _: () = msg_send![&img_preview, setImageScaling: 0_usize];
-            img_preview.setAutoresizingMask(
-                NSAutoresizingMaskOptions::NSViewWidthSizable
-                    | NSAutoresizingMaskOptions::NSViewHeightSizable,
-            );
+            img_preview.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
             img_preview.setHidden(true);
             cell.addSubview(&img_preview);
         }
@@ -1013,10 +952,7 @@ impl BlipRowView {
         );
         unsafe {
             body_lbl.setMaximumNumberOfLines(4);
-            body_lbl.setAutoresizingMask(
-                NSAutoresizingMaskOptions::NSViewWidthSizable
-                    | NSAutoresizingMaskOptions::NSViewHeightSizable,
-            );
+            body_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
             if let Some(cell_obj) = body_lbl.cell() {
                 cell_obj.setWraps(true);
                 let _: () = msg_send![&cell_obj, setLineBreakMode: 4_usize];
@@ -1038,10 +974,7 @@ impl BlipRowView {
         unsafe {
             paste_hint.setStringValue(ns_string!("Press Enter to paste"));
             paste_hint.setAlignment(NSTextAlignment::Right);
-            paste_hint.setAutoresizingMask(
-                NSAutoresizingMaskOptions::NSViewMinXMargin
-                    | NSAutoresizingMaskOptions::NSViewMaxYMargin,
-            );
+            paste_hint.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewMinXMargin);
             paste_hint.setHidden(true);
             cell.addSubview(&paste_hint);
         }
@@ -1227,23 +1160,12 @@ declare_class!(
 
         #[method(tableViewSelectionDidChange:)]
         fn table_selection_did_change(&self, _notification: &NSNotification) {
-            let (prev_sel, new_sel, tv_ptr) = {
-                let mut st = self.ivars().state.borrow_mut();
-                let prev_sel = st.picker.selected_index();
-                if st.table_view_ptr != 0 {
-                    let tv = unsafe { &*(st.table_view_ptr as *const NSTableView) };
-                    let row = unsafe { tv.selectedRow() };
-                    if row >= 0 {
-                        st.picker.set_selected(row as usize);
-                    }
-                }
-                (prev_sel, st.picker.selected_index(), st.table_view_ptr)
-            };
-            if prev_sel != new_sel && tv_ptr != 0 {
-                let tv = unsafe { &*(tv_ptr as *const NSTableView) };
-                let width = tv.bounds().size.width.max(280.0);
-                for idx in [prev_sel, new_sel] {
-                    self.configure_visible_row(tv, idx, width);
+            let mut st = self.ivars().state.borrow_mut();
+            if st.table_view_ptr != 0 {
+                let tv = unsafe { &*(st.table_view_ptr as *const NSTableView) };
+                let row = unsafe { tv.selectedRow() };
+                if row >= 0 {
+                    st.picker.set_selected(row as usize);
                 }
             }
         }
@@ -1280,8 +1202,9 @@ declare_class!(
                 let mut st = self.ivars().state.borrow_mut();
                 let hash_opt = st
                     .picker
-                    .filtered_entry_with_badge(row)
-                    .map(|(e, _)| e.content_hash.clone());
+                    .filtered_entries()
+                    .nth(row)
+                    .map(|(_, e)| e.content_hash.clone());
                 if let Some(hash) = hash_opt {
                     st.toggle_pin_hash(&hash);
                     true
@@ -1683,24 +1606,6 @@ declare_class!(
 );
 
 impl BlipAppKitController {
-    fn configure_visible_row(&self, table_view: &NSTableView, row_idx: usize, width: f64) {
-        let view_opt: Option<Retained<NSView>> = unsafe {
-            msg_send_id![
-                table_view,
-                viewAtColumn: 0_isize,
-                row: row_idx as isize,
-                makeIfNecessary: false
-            ]
-        };
-        if let Some(v) = view_opt {
-            let is_row: Bool = unsafe { msg_send![&*v, isKindOfClass: BlipRowView::class()] };
-            if is_row.as_bool() {
-                let cell = unsafe { Retained::cast::<BlipRowView>(v) };
-                let _ = self.configure_row_view(&cell, row_idx, width);
-            }
-        }
-    }
-
     fn build_row_view(&self, table_view: &NSTableView, row_idx: usize) -> Option<Retained<NSView>> {
         let mtm = MainThreadMarker::from(self);
         let width = table_view.bounds().size.width.max(280.0);
@@ -1729,16 +1634,6 @@ impl BlipAppKitController {
             ),
         };
 
-        if !self.configure_row_view(&cell, row_idx, width) {
-            return None;
-        }
-
-        let cell_view: Retained<NSTableCellView> = Retained::into_super(cell);
-        Some(Retained::into_super(cell_view))
-    }
-
-    fn configure_row_view(&self, cell: &BlipRowView, row_idx: usize, width: f64) -> bool {
-        let controller_ptr = (self as *const Self) as usize;
         {
             let mut st = self.ivars().state.borrow_mut();
             let MacOsUiState {
@@ -1754,9 +1649,7 @@ impl BlipAppKitController {
             let is_light = glass_theme == "light_popover";
             let is_expanded = hover_accordion && hovered_row == Some(row_idx);
             let is_selected = picker.selected_index() == row_idx;
-            let Some((entry, badge)) = picker.filtered_entry_with_badge(row_idx) else {
-                return false;
-            };
+            let (_, entry) = picker.filtered_entries().nth(row_idx)?;
             let is_image = entry.is_image;
             let is_pinned = pinned_hashes.contains(&entry.content_hash);
             let thumb_img = if is_image {
@@ -1773,37 +1666,44 @@ impl BlipAppKitController {
             cell.ivars().row_index.set(row_idx);
             cell.ivars().controller_ptr.set(controller_ptr);
             unsafe {
-                let _: () = msg_send![class!(CATransaction), begin];
-                let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
                 cell.setFrame(NSRect::new(
                     NSPoint::new(0.0, 0.0),
                     NSSize::new(width, height),
                 ));
-                let layer: Option<Retained<AnyObject>> = msg_send_id![cell, layer];
-                if let Some(layer) = layer {
-                    if is_expanded || is_selected {
-                        let bg = if is_light {
-                            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.55)
-                        } else {
-                            NSColor::colorWithCalibratedWhite_alpha(1.0, 0.09)
-                        };
+                if is_expanded || is_selected {
+                    cell.setWantsLayer(true);
+                    let bg = if is_light {
+                        NSColor::colorWithCalibratedWhite_alpha(1.0, 0.55)
+                    } else {
+                        NSColor::colorWithCalibratedWhite_alpha(1.0, 0.09)
+                    };
+                    let layer: Option<Retained<AnyObject>> = msg_send_id![&*cell, layer];
+                    if let Some(layer) = layer {
                         let cg_color: *const c_void = msg_send![&bg, CGColor];
                         let _: () = msg_send![&layer, setBackgroundColor: cg_color];
+                        let _: () = msg_send![&layer, setCornerRadius: 12.0_f64];
+                        let _: () = msg_send![&layer, setCornerCurve: ns_string!("continuous")];
+                        let _: () = msg_send![&layer, setBorderWidth: 0.0_f64];
                         apply_diagonal_glass_rim(
                             &layer,
                             NSRect::new(NSPoint::ZERO, NSSize::new(width, height)),
                             12.0,
                             is_light,
                         );
-                    } else {
-                        hide_diagonal_glass_rim(&layer);
+                    }
+                } else {
+                    let layer: Option<Retained<AnyObject>> = msg_send_id![&*cell, layer];
+                    if let Some(layer) = layer {
+                        remove_diagonal_glass_rim(&layer);
                         let clear: *const c_void = core::ptr::null();
                         let _: () = msg_send![&layer, setBackgroundColor: clear];
+                        let _: () = msg_send![&layer, setBorderWidth: 0.0_f64];
                     }
+                    cell.setWantsLayer(false);
                 }
-                let _: () = msg_send![class!(CATransaction), commit];
             }
 
+            let badge = classify_content(&entry.content);
             let mut left_x = 8.0_f64;
             let top_y = height - COMPACT_ROW_HEIGHT;
 
@@ -2030,9 +1930,8 @@ impl BlipAppKitController {
                 } else {
                     unsafe { img_preview.setImage(None) };
                     img_preview.setHidden(true);
-                    let body_preview = preview_body_text(&entry.content);
                     unsafe {
-                        body_lbl.setStringValue(&NSString::from_str(&body_preview));
+                        body_lbl.setStringValue(&NSString::from_str(&entry.content));
                         body_lbl.setFrame(NSRect::new(
                             NSPoint::new(8.0, 24.0),
                             NSSize::new((width - 16.0).max(40.0), (top_y - 46.0).max(20.0)),
@@ -2049,7 +1948,9 @@ impl BlipAppKitController {
                 paste_hint.setHidden(true);
             }
         }
-        true
+
+        let cell_view: Retained<NSTableCellView> = Retained::into_super(cell);
+        Some(Retained::into_super(cell_view))
     }
 
     fn set_shortcut_pill_title(&self, text: &str) {
@@ -2347,14 +2248,12 @@ impl BlipAppKitController {
     }
 
     fn move_selection(&self, delta: isize) {
-        let (tv_ptr, prev_idx, idx) = {
+        let (tv_ptr, idx) = {
             let mut st = self.ivars().state.borrow_mut();
-            let prev_idx = st.picker.selected_index();
             st.picker.move_selection(delta);
             let count = st.picker.filtered_len();
             (
                 if count > 0 { st.table_view_ptr } else { 0 },
-                prev_idx,
                 st.picker.selected_index().min(count.saturating_sub(1)),
             )
         };
@@ -2364,11 +2263,6 @@ impl BlipAppKitController {
                 let index_set = NSIndexSet::indexSetWithIndex(idx);
                 tv.selectRowIndexes_byExtendingSelection(&index_set, false);
                 tv.scrollRowToVisible(idx as isize);
-            }
-            if prev_idx != idx {
-                let width = tv.bounds().size.width.max(280.0);
-                self.configure_visible_row(tv, prev_idx, width);
-                self.configure_visible_row(tv, idx, width);
             }
         }
     }
@@ -2396,13 +2290,8 @@ impl BlipAppKitController {
         };
         if tv_ptr != 0 && !changed_indices.is_empty() {
             let tv = unsafe { &*(tv_ptr as *const NSTableView) };
-            let width = tv.bounds().size.width.max(280.0);
-            for &idx in &changed_indices {
-                self.configure_visible_row(tv, idx, width);
-            }
             unsafe {
-                // Animate the row-height change natively (ease-in-out, shared duration)
-                // without reloading row views.
+                // Animate the row-height change natively (ease-in-out, shared duration).
                 let _: () = msg_send![class!(NSAnimationContext), beginGrouping];
                 let ctx: Retained<AnyObject> =
                     msg_send_id![class!(NSAnimationContext), currentContext];
@@ -2416,28 +2305,28 @@ impl BlipAppKitController {
                 for idx in changed_indices {
                     let set = NSIndexSet::indexSetWithIndex(idx);
                     tv.noteHeightOfRowsWithIndexesChanged(&set);
+                    tv.reloadDataForRowIndexes_columnIndexes(
+                        &set,
+                        &NSIndexSet::indexSetWithIndex(0),
+                    );
                 }
                 let _: () = msg_send![class!(NSAnimationContext), endGrouping];
             }
         }
     }
 
-    fn clear_hovered_row_if_outside(&self, row: usize, win_pt: NSPoint) -> bool {
+    fn clear_hovered_row_if_outside(&self, row: usize, win_pt: NSPoint) {
         let (is_current, tv_ptr) = {
             let st = self.ivars().state.borrow();
             (st.hovered_row == Some(row), st.table_view_ptr)
         };
         if !is_current {
-            return false;
+            return;
         }
         if tv_ptr != 0 {
             let tv = unsafe { &*(tv_ptr as *const NSTableView) };
             let tv_pt = tv.convertPoint_fromView(win_pt, None);
             let target_row: NSInteger = unsafe { msg_send![tv, rowAtPoint: tv_pt] };
-            if target_row >= 0 && (target_row as usize) == row {
-                // Cursor is still inside this row (e.g. after a 120pt collapse shift).
-                return true;
-            }
             let next_pt = NSPoint::new(tv_pt.x, tv_pt.y + 5.0);
             let gap_row: NSInteger = unsafe { msg_send![tv, rowAtPoint: next_pt] };
             if (target_row >= 0 && (target_row as usize) != row)
@@ -2445,11 +2334,10 @@ impl BlipAppKitController {
             {
                 // Cursor moved onto another row (or across the 4pt gap); let its
                 // mouseEntered: transition atomically so collapsing doesn't jump rows.
-                return false;
+                return;
             }
         }
         self.set_hovered_row(None);
-        false
     }
 
     fn save_device_name(&self) {
@@ -2727,35 +2615,6 @@ fn make_symbol_button(
         btn.setAction(Some(action));
     }
     btn
-}
-
-fn preview_body_text(text: &str) -> std::borrow::Cow<'_, str> {
-    const MAX_BYTES: usize = 512;
-    const MAX_LINES: usize = 8;
-    let mut line_count = 1usize;
-    let mut cut_at: Option<usize> = None;
-    for (idx, ch) in text.char_indices() {
-        if idx + ch.len_utf8() > MAX_BYTES {
-            cut_at = Some(idx);
-            break;
-        }
-        if ch == '\n' {
-            if line_count >= MAX_LINES {
-                cut_at = Some(idx);
-                break;
-            }
-            line_count += 1;
-        }
-    }
-    match cut_at {
-        None => std::borrow::Cow::Borrowed(text),
-        Some(end) => {
-            let mut out = String::with_capacity(end + 3);
-            out.push_str(&text[..end]);
-            out.push('…');
-            std::borrow::Cow::Owned(out)
-        }
-    }
 }
 
 fn single_line_preview(text: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
@@ -3460,26 +3319,4 @@ pub fn build_native_appkit_ui(
     MacOsUiState::reload_table_ui(&state);
 
     Ok(controller)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::preview_body_text;
-
-    #[test]
-    fn preview_body_text_caps_bytes_and_lines_on_utf8_boundary() {
-        let short = "hello\nworld";
-        assert_eq!(preview_body_text(short).as_ref(), short);
-
-        let ten_lines = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10";
-        assert_eq!(
-            preview_body_text(ten_lines).as_ref(),
-            "1\n2\n3\n4\n5\n6\n7\n8…"
-        );
-
-        let multi_byte = "🦀".repeat(200);
-        let truncated = preview_body_text(&multi_byte);
-        assert!(truncated.ends_with('…'));
-        assert!(truncated.len() <= 512 + '…'.len_utf8());
-    }
 }
