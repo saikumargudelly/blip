@@ -1,11 +1,10 @@
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::thread;
-use std::time::Duration;
 
 use objc2::rc::autoreleasepool;
 use objc2::runtime::AnyObject;
@@ -17,9 +16,16 @@ use crate::db::{hash_bytes, MAX_ENTRY_BYTES, MAX_IMAGE_BYTES};
 
 use super::{is_concealed_macos_types, ClipboardIngestor, WatcherGuard};
 
-const MACOS_POLL_ACTIVE: Duration = Duration::from_millis(250);
-const MACOS_POLL_IDLE: Duration = Duration::from_millis(750);
+const MACOS_POLL_ACTIVE_NS: i64 = 250_000_000;
+const MACOS_LEEWAY_ACTIVE_NS: u64 = 50_000_000;
+const MACOS_POLL_IDLE_NS: i64 = 1_000_000_000;
+const MACOS_LEEWAY_IDLE_NS: u64 = 250_000_000;
+const MACOS_POLL_LOCKED_NS: i64 = 5_000_000_000;
+const MACOS_LEEWAY_LOCKED_NS: u64 = 1_000_000_000;
 const MACOS_IDLE_THRESHOLD: u32 = 40;
+const DISPATCH_TIME_NOW: u64 = 0;
+const DISPATCH_TIME_FOREVER: u64 = u64::MAX;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const MAX_RAW_TIFF_BYTES: usize = 25 * 1024 * 1024;
 const THUMB_MAX_PIXEL: i64 = 200;
 
@@ -41,6 +47,7 @@ extern "C" {
     fn CGImageGetWidth(image: *const c_void) -> usize;
     fn CGImageGetHeight(image: *const c_void) -> usize;
     fn CGImageRelease(image: *const c_void);
+    fn CGSessionCopyCurrentDictionary() -> *const c_void;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -54,6 +61,17 @@ extern "C" {
         key_callbacks: *const c_void,
         value_callbacks: *const c_void,
     ) -> *const c_void;
+    fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const c_void) -> bool;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: bool,
+    ) -> *const c_void;
     fn CFNumberCreate(
         allocator: *const c_void,
         the_type: isize,
@@ -65,25 +83,148 @@ extern "C" {
     static kCFTypeDictionaryValueCallBacks: u8;
 }
 
+extern "C" {
+    static _dispatch_source_type_timer: c_void;
+    fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+    fn dispatch_source_create(
+        source_type: *const c_void,
+        handle: usize,
+        mask: usize,
+        queue: *const c_void,
+    ) -> *mut c_void;
+    fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
+    fn dispatch_source_set_event_handler_f(
+        source: *mut c_void,
+        handler: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_source_set_cancel_handler_f(
+        source: *mut c_void,
+        handler: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_source_set_timer(source: *mut c_void, start: u64, interval: u64, leeway: u64);
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn dispatch_resume(object: *mut c_void);
+    fn dispatch_source_cancel(source: *mut c_void);
+    fn dispatch_retain(object: *mut c_void);
+    fn dispatch_release(object: *mut c_void);
+    fn dispatch_semaphore_create(value: isize) -> *mut c_void;
+    fn dispatch_semaphore_wait(dsema: *mut c_void, timeout: u64) -> isize;
+    fn dispatch_semaphore_signal(dsema: *mut c_void) -> isize;
+}
+
+pub(super) struct MacOsWakeSignal(usize);
+
+impl MacOsWakeSignal {
+    pub(super) fn signal(&self) {
+        if self.0 != 0 {
+            unsafe {
+                dispatch_semaphore_signal(self.0 as *mut c_void);
+            }
+        }
+    }
+}
+
+impl Drop for MacOsWakeSignal {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                dispatch_release(self.0 as *mut c_void);
+            }
+        }
+    }
+}
+
+extern "C" fn timer_signal_sem(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        unsafe {
+            dispatch_semaphore_signal(ctx);
+        }
+    }
+}
+
+extern "C" fn timer_release_sem(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        unsafe {
+            dispatch_release(ctx);
+        }
+    }
+}
+
+fn is_screen_locked(lock_key: *const c_void) -> bool {
+    if lock_key.is_null() {
+        return false;
+    }
+    unsafe {
+        let dict = CGSessionCopyCurrentDictionary();
+        if dict.is_null() {
+            return false;
+        }
+        let val = CFDictionaryGetValue(dict, lock_key);
+        let locked =
+            !val.is_null() && CFGetTypeID(val) == CFBooleanGetTypeID() && CFBooleanGetValue(val);
+        CFRelease(dict);
+        locked
+    }
+}
+
 pub fn start_watcher(ingestor: ClipboardIngestor) -> Result<WatcherGuard, String> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop_flag);
+    let sem = unsafe { dispatch_semaphore_create(0) };
+    if sem.is_null() {
+        return Err("failed to create macOS watcher semaphore".to_owned());
+    }
+    unsafe { dispatch_retain(sem) };
+    let wake_signal = MacOsWakeSignal(sem as usize);
+    let sem_addr = sem as usize;
 
     let join_handle = thread::Builder::new()
         .name("blip-watcher-macos".to_owned())
         .spawn(move || {
-            run_macos_watcher_loop(&ingestor, &stop_worker);
+            run_macos_watcher_loop(&ingestor, &stop_worker, sem_addr as *mut c_void);
         })
-        .map_err(|e| format!("failed to spawn macOS clipboard watcher: {e}"))?;
+        .map_err(|e| {
+            unsafe { dispatch_release(sem) };
+            format!("failed to spawn macOS clipboard watcher: {e}")
+        })?;
 
     Ok(WatcherGuard {
         stop_flag,
+        wake_signal,
         ignored_keywords: std::sync::Arc::default(),
         join_handle: Some(join_handle),
     })
 }
 
-fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool) {
+fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool, sem: *mut c_void) {
+    let queue = unsafe { dispatch_queue_create(c"com.blip.watcher".as_ptr(), ptr::null()) };
+    let timer = unsafe {
+        dispatch_source_create(
+            ptr::addr_of!(_dispatch_source_type_timer).cast::<c_void>(),
+            0,
+            0,
+            queue,
+        )
+    };
+    unsafe {
+        dispatch_retain(sem);
+        dispatch_set_context(timer, sem);
+        dispatch_source_set_event_handler_f(timer, timer_signal_sem);
+        dispatch_source_set_cancel_handler_f(timer, timer_release_sem);
+        dispatch_resume(timer);
+    }
+
+    let lock_key = unsafe {
+        let key_bytes = b"CGSSessionScreenIsLocked";
+        CFStringCreateWithBytes(
+            ptr::null(),
+            key_bytes.as_ptr(),
+            key_bytes.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            false,
+        )
+    };
+
     let mut last_seen_change_count = autoreleasepool(|_| unsafe {
         let pb = NSPasteboard::generalPasteboard();
         pb.changeCount()
@@ -91,12 +232,22 @@ fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool) 
     let mut unchanged_polls: u32 = 0;
 
     while !stop_flag.load(Ordering::Acquire) {
-        let sleep_dur = if unchanged_polls >= MACOS_IDLE_THRESHOLD {
-            MACOS_POLL_IDLE
+        let (interval_ns, leeway_ns) = if is_screen_locked(lock_key) {
+            (MACOS_POLL_LOCKED_NS, MACOS_LEEWAY_LOCKED_NS)
+        } else if unchanged_polls >= MACOS_IDLE_THRESHOLD {
+            (MACOS_POLL_IDLE_NS, MACOS_LEEWAY_IDLE_NS)
         } else {
-            MACOS_POLL_ACTIVE
+            (MACOS_POLL_ACTIVE_NS, MACOS_LEEWAY_ACTIVE_NS)
         };
-        thread::sleep(sleep_dur);
+        unsafe {
+            dispatch_source_set_timer(
+                timer,
+                dispatch_time(DISPATCH_TIME_NOW, interval_ns),
+                DISPATCH_TIME_FOREVER,
+                leeway_ns,
+            );
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        }
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
@@ -229,6 +380,16 @@ fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool) 
         } else {
             unchanged_polls = unchanged_polls.saturating_add(1);
         }
+    }
+
+    unsafe {
+        if !lock_key.is_null() {
+            CFRelease(lock_key);
+        }
+        dispatch_source_cancel(timer);
+        dispatch_release(timer);
+        dispatch_release(queue);
+        dispatch_release(sem);
     }
 }
 

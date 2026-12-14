@@ -1229,11 +1229,21 @@ declare_class!(
 
         #[method(deferredIdlePurge:)]
         fn deferred_idle_purge(&self, _timer: Option<&NSTimer>) {
-            let should_reclaim = {
+            let (should_reclaim, tv_ptr) = {
                 let mut st = self.ivars().state.borrow_mut();
                 st.pending_purge_timer = None;
-                !st.show_preferences
+                if !st.panel_visible && !st.show_preferences {
+                    st.thumb_cache.clear();
+                    st.picker.clear_for_idle();
+                    (true, st.table_view_ptr)
+                } else {
+                    (false, 0)
+                }
             };
+            if tv_ptr != 0 {
+                let tv = unsafe { &*(tv_ptr as *const NSTableView) };
+                unsafe { tv.reloadData() };
+            }
             if should_reclaim {
                 reclaim_idle_memory();
             }
@@ -2020,13 +2030,14 @@ impl BlipAppKitController {
         st.cancel_pending_purge();
         let timer = unsafe {
             NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                0.15,
+                45.0,
                 self,
                 sel!(deferredIdlePurge:),
                 None,
                 false,
             )
         };
+        unsafe { timer.setTolerance(5.0) };
         st.pending_purge_timer = Some(timer);
     }
 
@@ -2204,8 +2215,6 @@ impl BlipAppKitController {
             st.settings.teardown();
             st.panel_visible = false;
             st.hovered_row = None;
-            st.thumb_cache.clear();
-            st.picker.clear_for_idle();
             st.visibility.dismiss();
             (Arc::clone(&st.platform), st.table_view_ptr, had_prefs)
         };
@@ -2442,8 +2451,6 @@ impl BlipAppKitController {
                 }
                 st.panel_visible = false;
                 st.hovered_row = None;
-                st.thumb_cache.clear();
-                st.picker.clear_for_idle();
                 st.visibility.dismiss();
                 Some((
                     payload,

@@ -219,6 +219,8 @@ impl ClipboardIngestor {
 pub struct WatcherGuard {
     #[cfg(target_os = "macos")]
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "macos")]
+    wake_signal: macos::MacOsWakeSignal,
     #[cfg(target_os = "windows")]
     thread_id: Arc<std::sync::atomic::AtomicU32>,
     ignored_keywords: Arc<RwLock<Vec<String>>>,
@@ -264,8 +266,11 @@ impl WatcherGuard {
 impl Drop for WatcherGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        self.stop_flag
-            .store(true, std::sync::atomic::Ordering::Release);
+        {
+            self.stop_flag
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.wake_signal.signal();
+        }
         #[cfg(target_os = "windows")]
         {
             let tid = self.thread_id.load(std::sync::atomic::Ordering::Acquire);
