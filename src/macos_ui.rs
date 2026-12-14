@@ -1930,8 +1930,9 @@ impl BlipAppKitController {
                 } else {
                     unsafe { img_preview.setImage(None) };
                     img_preview.setHidden(true);
+                    let body_preview = preview_body_text(&entry.content);
                     unsafe {
-                        body_lbl.setStringValue(&NSString::from_str(&entry.content));
+                        body_lbl.setStringValue(&NSString::from_str(&body_preview));
                         body_lbl.setFrame(NSRect::new(
                             NSPoint::new(8.0, 24.0),
                             NSSize::new((width - 16.0).max(40.0), (top_y - 46.0).max(20.0)),
@@ -2615,6 +2616,35 @@ fn make_symbol_button(
         btn.setAction(Some(action));
     }
     btn
+}
+
+fn preview_body_text(text: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_BYTES: usize = 512;
+    const MAX_LINES: usize = 8;
+    let mut line_count = 1usize;
+    let mut cut_at: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if idx + ch.len_utf8() > MAX_BYTES {
+            cut_at = Some(idx);
+            break;
+        }
+        if ch == '\n' {
+            if line_count >= MAX_LINES {
+                cut_at = Some(idx);
+                break;
+            }
+            line_count += 1;
+        }
+    }
+    match cut_at {
+        None => std::borrow::Cow::Borrowed(text),
+        Some(end) => {
+            let mut out = String::with_capacity(end + 3);
+            out.push_str(&text[..end]);
+            out.push('…');
+            std::borrow::Cow::Owned(out)
+        }
+    }
 }
 
 fn single_line_preview(text: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
@@ -3319,4 +3349,26 @@ pub fn build_native_appkit_ui(
     MacOsUiState::reload_table_ui(&state);
 
     Ok(controller)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_body_text;
+
+    #[test]
+    fn preview_body_text_caps_bytes_and_lines_on_utf8_boundary() {
+        let short = "hello\nworld";
+        assert_eq!(preview_body_text(short).as_ref(), short);
+
+        let ten_lines = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10";
+        assert_eq!(
+            preview_body_text(ten_lines).as_ref(),
+            "1\n2\n3\n4\n5\n6\n7\n8…"
+        );
+
+        let multi_byte = "🦀".repeat(200);
+        let truncated = preview_body_text(&multi_byte);
+        assert!(truncated.ends_with('…'));
+        assert!(truncated.len() <= 512 + '…'.len_utf8());
+    }
 }

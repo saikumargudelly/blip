@@ -587,8 +587,18 @@ impl PlatformWindow for MacOsPlatformWindow {
                 max_y: vf.origin.y + vf.size.height,
             };
             let (ox, oy) = clamp_origin_to_work_area(left_x, top_y - h, w, h, area);
+            if (frame.origin.x - ox).abs() <= 0.5
+                && (frame.origin.y - oy).abs() <= 0.5
+                && (frame.size.width - w).abs() <= 0.5
+                && (frame.size.height - h).abs() <= 0.5
+            {
+                return;
+            }
             panel.setFrame_display(NSRect::new(NSPoint::new(ox, oy), NSSize::new(w, h)), true);
         } else {
+            if (frame.size.width - w).abs() <= 0.5 && (frame.size.height - h).abs() <= 0.5 {
+                return;
+            }
             panel.setContentSize(NSSize::new(w, h));
         }
 
