@@ -51,6 +51,7 @@ pub struct SettingsRefs {
     pub join_code_field_ptr: usize,
     pub peers_stack_ptr: usize,
     pub storage_summary_lbl_ptr: usize,
+    pub keychain_switch_ptr: usize,
     pub access_status_lbl_ptr: usize,
     pub access_open_btn_ptr: usize,
     pub clear_all_btn_ptr: usize,
@@ -81,6 +82,7 @@ impl SettingsRefs {
             join_code_field_ptr: 0,
             peers_stack_ptr: 0,
             storage_summary_lbl_ptr: 0,
+            keychain_switch_ptr: 0,
             access_status_lbl_ptr: 0,
             access_open_btn_ptr: 0,
             clear_all_btn_ptr: 0,
@@ -440,7 +442,7 @@ pub fn build_settings_ui(
         mtm,
         &gen_inner,
         "Auto-Paste on Select",
-        "Send Cmd+V after picking",
+        "Automatically sends ⌘V after selecting an item. Requires macOS Accessibility permission.",
         &paste_auto_switch,
         &lbl_col,
         &sec_col,
@@ -647,6 +649,18 @@ pub fn build_settings_ui(
     );
     add_separator(mtm, &stor_inner);
 
+    let keychain_switch = make_switch(mtm, controller, sel!(toggleUseKeychain:));
+    add_setting_row(
+        mtm,
+        &stor_inner,
+        "Store encryption key in macOS Keychain",
+        "Stronger protection against apps/AI agents with Full Disk Access. Prompts for Mac password once.",
+        &keychain_switch,
+        &lbl_col,
+        &sec_col,
+    );
+    add_separator(mtm, &stor_inner);
+
     let access_status_lbl = make_label_ctrl(mtm, "Granted", 11.5, &sec_col);
     let access_open_btn =
         make_push_button(mtm, "Settings", controller, sel!(openAccessibilityClicked:));
@@ -755,6 +769,7 @@ pub fn build_settings_ui(
         join_code_field_ptr: Retained::into_raw(join_code_field) as usize,
         peers_stack_ptr: Retained::into_raw(peers_stack) as usize,
         storage_summary_lbl_ptr: Retained::into_raw(storage_summary_lbl) as usize,
+        keychain_switch_ptr: Retained::into_raw(keychain_switch) as usize,
         access_status_lbl_ptr: Retained::into_raw(access_status_lbl) as usize,
         access_open_btn_ptr: Retained::into_raw(access_open_btn) as usize,
         clear_all_btn_ptr: Retained::into_raw(clear_all_btn) as usize,
@@ -872,14 +887,40 @@ fn add_setting_row(
     let d_lbl = make_label_ctrl(mtm, desc, 10.5, desc_col);
     unsafe {
         t_lbl.setFont(Some(&NSFont::boldSystemFontOfSize(12.5)));
+        if let Some(cell) = t_lbl.cell() {
+            cell.setWraps(true);
+            cell.setUsesSingleLineMode(false);
+        }
+        t_lbl.setMaximumNumberOfLines(0);
+        t_lbl.setContentCompressionResistancePriority_forOrientation(
+            250.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        t_lbl.setContentHuggingPriority_forOrientation(
+            250.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
         if let Some(cell) = d_lbl.cell() {
             cell.setWraps(true);
+            cell.setUsesSingleLineMode(false);
         }
-        d_lbl.setMaximumNumberOfLines(2);
+        d_lbl.setMaximumNumberOfLines(0);
+        d_lbl.setContentCompressionResistancePriority_forOrientation(
+            250.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        d_lbl.setContentHuggingPriority_forOrientation(
+            250.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
         left.addArrangedSubview(&t_lbl);
         left.addArrangedSubview(&d_lbl);
         let left_v: &NSView = &left;
         left_v.setContentCompressionResistancePriority_forOrientation(
+            250.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        left_v.setContentHuggingPriority_forOrientation(
             250.0,
             NSLayoutConstraintOrientation::Horizontal,
         );

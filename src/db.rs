@@ -40,7 +40,9 @@ impl SearchMode {
 pub struct AppConfig {
     pub launch_at_login: bool,
     pub search_mode: SearchMode,
+    pub auto_paste: bool,
     pub paste_automatically: bool,
+    pub use_keychain: bool,
     pub show_quick_paste_numbers: bool,
     pub history_limit: usize,
     pub show_menu_bar_icon: bool,
@@ -51,10 +53,14 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let default_auto_paste = !cfg!(target_os = "macos");
+        let default_use_keychain = !cfg!(target_os = "macos");
         Self {
             launch_at_login: true,
             search_mode: SearchMode::Fuzzy,
-            paste_automatically: true,
+            auto_paste: default_auto_paste,
+            paste_automatically: default_auto_paste,
+            use_keychain: default_use_keychain,
             show_quick_paste_numbers: true,
             history_limit: MAX_HISTORY_ITEMS,
             show_menu_bar_icon: true,
@@ -182,7 +188,7 @@ pub struct ClipboardStore {
 
 impl ClipboardStore {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let hex_key = crate::storage::keystore::get_or_create_db_key()?;
+        let hex_key = crate::storage::keystore::get_or_create_db_key_for_path(path)?;
         Self::open_with_key(path, &hex_key)
     }
 
@@ -613,8 +619,17 @@ impl ClipboardStore {
         if let Ok(Some(v)) = self.get_config("search_mode") {
             cfg.search_mode = SearchMode::from_config_str(&v);
         }
-        if let Ok(Some(v)) = self.get_config("paste_automatically") {
-            cfg.paste_automatically = v != "false";
+        if let Ok(Some(v)) = self.get_config("auto_paste") {
+            let enabled = v != "false";
+            cfg.auto_paste = enabled;
+            cfg.paste_automatically = enabled;
+        } else if let Ok(Some(v)) = self.get_config("paste_automatically") {
+            let enabled = v != "false";
+            cfg.auto_paste = enabled;
+            cfg.paste_automatically = enabled;
+        }
+        if let Ok(Some(v)) = self.get_config("use_keychain") {
+            cfg.use_keychain = v == "true";
         }
         if let Ok(Some(v)) = self.get_config("show_quick_paste_numbers") {
             cfg.show_quick_paste_numbers = v != "false";
@@ -1272,5 +1287,22 @@ mod tests {
         let reopened = ClipboardStore::open_with_key(&db_file, &key).unwrap();
         assert_eq!(reopened.count().unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_config_defaults_zero_prompt_on_macos() {
+        let cfg = AppConfig::default();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!cfg.auto_paste);
+            assert!(!cfg.paste_automatically);
+            assert!(!cfg.use_keychain);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(cfg.auto_paste);
+            assert!(cfg.paste_automatically);
+            assert!(cfg.use_keychain);
+        }
     }
 }

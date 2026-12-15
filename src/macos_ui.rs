@@ -313,13 +313,11 @@ impl MacOsUiState {
         }
         if self.settings.paste_auto_switch_ptr != 0 {
             let sw = unsafe { &*(self.settings.paste_auto_switch_ptr as *const NSSwitch) };
-            unsafe {
-                sw.setState(if self.config.paste_automatically {
-                    1
-                } else {
-                    0
-                })
-            };
+            unsafe { sw.setState(if self.config.auto_paste { 1 } else { 0 }) };
+        }
+        if self.settings.keychain_switch_ptr != 0 {
+            let sw = unsafe { &*(self.settings.keychain_switch_ptr as *const NSSwitch) };
+            unsafe { sw.setState(if self.config.use_keychain { 1 } else { 0 }) };
         }
         if self.settings.limit_popup_ptr != 0 {
             let pop = unsafe { &*(self.settings.limit_popup_ptr as *const NSPopUpButton) };
@@ -372,18 +370,26 @@ impl MacOsUiState {
             unsafe { lbl.setStringValue(&NSString::from_str(&txt)) };
         }
         if self.settings.access_status_lbl_ptr != 0 {
-            let granted = is_accessibility_trusted();
             let lbl = unsafe { &*(self.settings.access_status_lbl_ptr as *const NSTextField) };
-            unsafe {
-                lbl.setStringValue(&NSString::from_str(if granted {
-                    "Granted"
-                } else {
-                    "Required"
-                }));
-            }
-            if self.settings.access_open_btn_ptr != 0 {
-                let btn = unsafe { &*(self.settings.access_open_btn_ptr as *const NSButton) };
-                btn.setHidden(granted);
+            if !self.config.auto_paste {
+                unsafe { lbl.setStringValue(ns_string!("Copy-Only")) };
+                if self.settings.access_open_btn_ptr != 0 {
+                    let btn = unsafe { &*(self.settings.access_open_btn_ptr as *const NSButton) };
+                    btn.setHidden(true);
+                }
+            } else {
+                let granted = is_accessibility_trusted();
+                unsafe {
+                    lbl.setStringValue(&NSString::from_str(if granted {
+                        "Granted"
+                    } else {
+                        "Required"
+                    }));
+                }
+                if self.settings.access_open_btn_ptr != 0 {
+                    let btn = unsafe { &*(self.settings.access_open_btn_ptr as *const NSButton) };
+                    btn.setHidden(granted);
+                }
             }
         }
         if self.settings.clear_all_btn_ptr != 0 {
@@ -558,8 +564,14 @@ impl MacOsUiState {
         set_hidden(ptrs[15].0, in_prefs || is_editing);
         set_hidden(ptrs[16].0, !in_prefs);
         if is_editing && ptrs[14].0 != 0 {
+            let auto_paste = state.borrow().config.auto_paste;
             let lbl = unsafe { &*(ptrs[14].0 as *const NSTextField) };
-            unsafe { lbl.setStringValue(ns_string!("⌘↵ Paste · Esc Cancel")) };
+            let edit_hint = if auto_paste {
+                ns_string!("⌘↵ Paste · Esc Cancel")
+            } else {
+                ns_string!("⌘↵ Copy · Esc Cancel")
+            };
+            unsafe { lbl.setStringValue(edit_hint) };
         }
         if in_prefs {
             state.borrow_mut().sync_prefs_controls(mtm);
@@ -575,7 +587,7 @@ impl MacOsUiState {
             st.apply_panel_min_size();
             let count = st.picker.filtered_len();
             let selected_idx = st.picker.selected_index();
-            let status_text = if !st.lan_sync_enabled {
+            let sync_part = if !st.lan_sync_enabled {
                 "○ Sync Off".to_owned()
             } else {
                 match st.sync_handle.as_ref().map(|s| s.discovered_peers().len()) {
@@ -585,6 +597,7 @@ impl MacOsUiState {
                     _ => "○ Local Only".to_owned(),
                 }
             };
+            let status_text = format!("{sync_part} · {}", footer_action_hint(st.config.auto_paste));
             (
                 st.table_view_ptr,
                 st.status_label_ptr,
@@ -1438,9 +1451,54 @@ declare_class!(
             let Some(obj) = sender else { return };
             let sw = unsafe { &*(obj as *const AnyObject as *const NSSwitch) };
             let enabled = unsafe { sw.state() } != 0;
-            let mut st = self.ivars().state.borrow_mut();
-            st.config.paste_automatically = enabled;
-            let _ = st.store.save_bool_config("paste_automatically", enabled);
+            {
+                let mut st = self.ivars().state.borrow_mut();
+                st.config.auto_paste = enabled;
+                st.config.paste_automatically = enabled;
+                let _ = st.store.save_bool_config("auto_paste", enabled);
+                let _ = st.store.save_bool_config("paste_automatically", enabled);
+            }
+            if enabled {
+                let _ = request_accessibility_prompt();
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                self.ivars().state.borrow_mut().sync_prefs_controls(mtm);
+            }
+            MacOsUiState::reload_table_ui(&self.ivars().state);
+        }
+
+        #[method(toggleUseKeychain:)]
+        fn toggle_use_keychain(&self, sender: Option<&AnyObject>) {
+            let Some(obj) = sender else { return };
+            let sw = unsafe { &*(obj as *const AnyObject as *const NSSwitch) };
+            let enabled = unsafe { sw.state() } != 0;
+            let db_dir = match default_db_path() {
+                Ok(p) => p
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| std::path::PathBuf::from(".")),
+                Err(e) => {
+                    unsafe { sw.setState(if enabled { 0 } else { 1 }) };
+                    show_keychain_error_alert(&e);
+                    return;
+                }
+            };
+            let migration_result = if enabled {
+                crate::storage::keystore::migrate_key_to_keychain(&db_dir)
+            } else {
+                crate::storage::keystore::migrate_key_to_local_file(&db_dir)
+            };
+            match migration_result {
+                Ok(()) => {
+                    let mut st = self.ivars().state.borrow_mut();
+                    st.config.use_keychain = enabled;
+                    let _ = st.store.save_bool_config("use_keychain", enabled);
+                }
+                Err(err) => {
+                    unsafe { sw.setState(if enabled { 0 } else { 1 }) };
+                    show_keychain_error_alert(&err);
+                }
+            }
         }
 
         #[method(changeHistoryLimitPopup:)]
@@ -1803,6 +1861,7 @@ impl BlipAppKitController {
                 ref pinned_hashes,
                 ref mut thumb_cache,
                 ref glass_theme,
+                ref config,
                 hover_accordion,
                 hovered_row,
                 ..
@@ -2077,6 +2136,8 @@ impl BlipAppKitController {
                         NSPoint::new(width - 98.0, top_y - 20.0),
                         NSSize::new(90.0, 15.0),
                     ));
+                    paste_hint
+                        .setStringValue(&NSString::from_str(footer_action_hint(config.auto_paste)));
                     paste_hint.setFrame(NSRect::new(
                         NSPoint::new(width - 148.0, 6.0),
                         NSSize::new(140.0, 14.0),
@@ -2813,7 +2874,7 @@ impl BlipAppKitController {
             }
             (
                 edited,
-                st.config.paste_automatically,
+                st.config.auto_paste,
                 Arc::clone(&st.platform),
                 Arc::clone(&st.suppression),
                 Arc::clone(&st.paste_in_flight),
@@ -2850,7 +2911,9 @@ impl BlipAppKitController {
             let tv = unsafe { &*(tv_ptr as *const NSTableView) };
             unsafe { tv.reloadData() };
         }
-        if paste_auto && restored && !paste_in_flight.swap(true, Ordering::AcqRel) {
+        let should_paste =
+            paste_auto && should_synthesize_paste(paste_auto, restored, is_accessibility_trusted());
+        if should_paste && !paste_in_flight.swap(true, Ordering::AcqRel) {
             struct NoopWriter;
             impl ClipboardWriter for NoopWriter {
                 fn write_text(&self, _text: &str) -> Result<(), String> {
@@ -2927,7 +2990,7 @@ impl BlipAppKitController {
                 Some((
                     payload,
                     None,
-                    st.config.paste_automatically,
+                    st.config.auto_paste,
                     Arc::clone(&st.platform),
                     Arc::clone(&st.suppression),
                     Arc::clone(&st.paste_in_flight),
@@ -2956,7 +3019,7 @@ impl BlipAppKitController {
                 Some((
                     payload,
                     image_bytes,
-                    st.config.paste_automatically,
+                    st.config.auto_paste,
                     Arc::clone(&st.platform),
                     Arc::clone(&st.suppression),
                     Arc::clone(&st.paste_in_flight),
@@ -2998,7 +3061,9 @@ impl BlipAppKitController {
                 pb.setData_forType(Some(&ns_data), ns_string!("public.png"));
                 suppression.suppress_change_count(pb.changeCount());
             });
-            if paste_auto && !paste_in_flight.swap(true, Ordering::AcqRel) {
+            let should_paste =
+                paste_auto && should_synthesize_paste(paste_auto, true, is_accessibility_trusted());
+            if should_paste && !paste_in_flight.swap(true, Ordering::AcqRel) {
                 struct NoopWriter;
                 impl ClipboardWriter for NoopWriter {
                     fn write_text(&self, _text: &str) -> Result<(), String> {
@@ -3042,12 +3107,78 @@ impl BlipAppKitController {
     }
 }
 
+pub(crate) fn footer_action_hint(auto_paste: bool) -> &'static str {
+    if auto_paste {
+        "↵ Paste"
+    } else {
+        "↵ Copy"
+    }
+}
+
+pub(crate) fn should_synthesize_paste(
+    auto_paste: bool,
+    focus_restored: bool,
+    accessibility_trusted: bool,
+) -> bool {
+    auto_paste && focus_restored && accessibility_trusted
+}
+
 fn is_accessibility_trusted() -> bool {
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
     }
     unsafe { AXIsProcessTrustedWithOptions(core::ptr::null()) }
+}
+
+fn request_accessibility_prompt() -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            core::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            core::ptr::null(),
+            core::ptr::null(),
+        );
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        if !dict.is_null() {
+            CFRelease(dict);
+        }
+        trusted
+    }
+}
+
+fn show_keychain_error_alert(message: &str) {
+    let Some(alert_cls) = objc2::runtime::AnyClass::get("NSAlert") else {
+        return;
+    };
+    unsafe {
+        let alert: Retained<AnyObject> = msg_send_id![alert_cls, new];
+        let _: () = msg_send![&alert, setMessageText: ns_string!("Keychain Migration Failed")];
+        let _: () = msg_send![&alert, setInformativeText: &*NSString::from_str(message)];
+        let _: isize = msg_send![&alert, runModal];
+    }
 }
 
 fn make_label(
@@ -3813,8 +3944,8 @@ pub fn build_native_appkit_ui(
 
     let status_label = make_label(
         mtm,
-        "○ Local Only",
-        NSRect::new(NSPoint::new(12.0, 7.0), NSSize::new(180.0, 16.0)),
+        "○ Local Only · ↵ Copy",
+        NSRect::new(NSPoint::new(12.0, 7.0), NSSize::new(240.0, 16.0)),
         11.0,
         &sec_col,
     );
@@ -3871,7 +4002,7 @@ pub fn build_native_appkit_ui(
 
 #[cfg(test)]
 mod tests {
-    use super::preview_body_text;
+    use super::{footer_action_hint, preview_body_text, should_synthesize_paste};
 
     #[test]
     fn preview_body_text_caps_bytes_and_lines_on_utf8_boundary() {
@@ -3888,5 +4019,16 @@ mod tests {
         let truncated = preview_body_text(&multi_byte);
         assert!(truncated.ends_with('…'));
         assert!(truncated.len() <= 512 + '…'.len_utf8());
+    }
+
+    #[test]
+    fn copy_only_vs_auto_paste_dispatch_and_footer_hint() {
+        assert_eq!(footer_action_hint(false), "↵ Copy");
+        assert_eq!(footer_action_hint(true), "↵ Paste");
+
+        assert!(!should_synthesize_paste(false, true, true));
+        assert!(!should_synthesize_paste(true, false, true));
+        assert!(!should_synthesize_paste(true, true, false));
+        assert!(should_synthesize_paste(true, true, true));
     }
 }
