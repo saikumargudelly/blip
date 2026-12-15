@@ -1,0 +1,38 @@
+name: Deploy Site to blipclip.github.io
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/index.html"
+      - "docs/blip-icon.svg"
+      - "docs/favicon.svg"
+  workflow_dispatch:
+
+jobs:
+  sync-site:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout blip
+        uses: actions/checkout@v4
+
+      - name: Checkout blipclip.github.io
+        uses: actions/checkout@v4
+        with:
+          repository: blipclip/blipclip.github.io
+          token: ${{ secrets.SITE_DEPLOY_TOKEN }}
+          path: site-repo
+
+      - name: Sync landing page files
+        run: |
+          cp docs/index.html docs/blip-icon.svg site-repo/
+          cd site-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html blip-icon.svg
+          if git diff --cached --quiet; then
+            echo "No changes to deploy."
+            exit 0
+          fi
+          git commit -m "chore: sync landing page from blip@${GITHUB_SHA::7}"
+          git push origin main
