@@ -1544,7 +1544,7 @@
 
               <div class="popup-footer">
                 <span>4 items · SQLCipher encrypted</span>
-                <span><kbd id="footer-enter-kbd">↵</kbd> paste</span>
+                <span><kbd id="footer-enter-kbd">↵</kbd> <span id="footer-enter-action">copy</span></span>
               </div>
             </div>
 
@@ -1630,7 +1630,7 @@
             </div>
             <div>
               <h3>Pick and paste, one-handed</h3>
-              <p>Hold <kbd>⌘⇧</kbd> (or <kbd>Ctrl+Shift</kbd>), tap <kbd>V</kbd> to cycle history, and let go to paste.</p>
+              <p>Hold <kbd>⌘⇧</kbd> (or <kbd>Ctrl+Shift</kbd>), tap <kbd>V</kbd> to cycle history, and let go to copy or paste.</p>
             </div>
           </article>
 
@@ -1644,7 +1644,7 @@
             </div>
             <div>
               <h3>Paste it all at once</h3>
-              <p>Hold <kbd>Shift</kbd> + <kbd>↑/↓</kbd> to queue items (<kbd>#1</kbd>, <kbd>#2</kbd>, <kbd>#3</kbd>) and paste them together in order.</p>
+              <p>Hold <kbd>Shift</kbd> + <kbd>↑/↓</kbd> to queue items (<kbd>#1</kbd>, <kbd>#2</kbd>, <kbd>#3</kbd>) and copy or paste them together in order.</p>
             </div>
           </article>
 
@@ -1657,7 +1657,7 @@
             </div>
             <div>
               <h3>Edit before you paste</h3>
-              <p>Press <kbd>⌘E</kbd> / <kbd>Ctrl+E</kbd> to tweak copied text inline, then <kbd>⌘↵</kbd> to paste.</p>
+              <p>Press <kbd>⌘E</kbd> / <kbd>Ctrl+E</kbd> to tweak copied text inline, then <kbd>⌘↵</kbd> to copy or paste.</p>
             </div>
           </article>
 
@@ -1746,7 +1746,7 @@
               </svg>
             </div>
             <h3>Encrypted at rest</h3>
-            <p>SQLCipher DB locked with a key in macOS Keychain / Windows Credential Manager (blocks apps &amp; AI agents with Full Disk Access).</p>
+            <p>SQLCipher-encrypted database with zero-prompt local storage by default, plus optional macOS Keychain / Windows Credential Manager lock to block apps &amp; AI agents with Full Disk Access.</p>
           </article>
 
           <article class="privacy-tile">
@@ -1826,7 +1826,7 @@
               </svg>
             </summary>
             <div class="faq-answer">
-              Yes. History is stored in a SQLCipher-encrypted SQLite database with the key kept in macOS Keychain / Windows Credential Manager, blocking apps and AI agents even if they have Full Disk Access. Password managers and OS-concealed clipboard items are skipped before they ever touch disk or LAN.
+              Yes. History is stored in a SQLCipher-encrypted SQLite database with zero permission prompts on launch, and you can optionally lock the key in macOS Keychain (Windows uses Credential Manager) to block apps and AI agents even with Full Disk Access. Password managers and OS-concealed clipboard items are skipped before they ever touch disk or LAN.
             </div>
           </details>
 
@@ -1929,6 +1929,7 @@
       var popupOsPill = document.getElementById("popup-os-pill");
       var rowEditKbd = document.getElementById("row-edit-kbd");
       var footerEnterKbd = document.getElementById("footer-enter-kbd");
+      var footerEnterAction = document.getElementById("footer-enter-action");
       var peerDeviceName = document.getElementById("peer-device-name");
       var keycapOpen = document.getElementById("keycap-open");
       var keycapEdit = document.getElementById("keycap-edit");
@@ -1946,6 +1947,7 @@
         if (popupOsPill) popupOsPill.textContent = win ? "egui · Win32" : "AppKit";
         if (rowEditKbd) rowEditKbd.textContent = win ? "Ctrl+E" : "⌘E";
         if (footerEnterKbd) footerEnterKbd.textContent = win ? "Enter" : "↵";
+        if (footerEnterAction) footerEnterAction.textContent = win ? "paste" : "copy";
         if (peerDeviceName) peerDeviceName.textContent = win ? "MacBook Pro" : "Windows 11 PC";
         if (keycapOpen) keycapOpen.textContent = win ? "Ctrl + Alt + V" : "⌘ ⌥ V";
         if (keycapEdit) keycapEdit.textContent = win ? "Ctrl + E" : "⌘ E";
