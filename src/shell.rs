@@ -1186,14 +1186,14 @@ impl BlipApp {
                                     let badge_galley = ui.painter().layout_no_wrap(
                                         format!("#{}", qpos + 1),
                                         egui::FontId::proportional(12.0),
-                                        palette.accent_text,
+                                        palette.text_primary,
                                     );
                                     let pos = egui::pos2(
                                         right_cursor_x - badge_galley.size().x,
                                         rect.center().y - badge_galley.size().y * 0.5,
                                     );
                                     right_cursor_x = pos.x - 8.0;
-                                    ui.painter().galley(pos, badge_galley, palette.accent_text);
+                                    ui.painter().galley(pos, badge_galley, palette.text_primary);
                                 } else if self.config.show_quick_paste_numbers && row_idx < 9 {
                                     #[cfg(target_os = "macos")]
                                     let shortcut = format!("⌘ {}", row_idx + 1);
