@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -124,6 +125,7 @@ pub struct ClipboardIngestor {
     store: ClipboardStore,
     suppression: Arc<SuppressionRegistry>,
     ignored_keywords: Arc<RwLock<Vec<String>>>,
+    excluded_apps: Arc<RwLock<HashSet<String>>>,
     on_change: Option<OnClipboardChange>,
 }
 
@@ -137,6 +139,7 @@ impl ClipboardIngestor {
             store,
             suppression,
             ignored_keywords: Arc::default(),
+            excluded_apps: Arc::default(),
             on_change,
         }
     }
@@ -144,6 +147,16 @@ impl ClipboardIngestor {
     pub fn with_ignored_keywords(mut self, keywords: Arc<RwLock<Vec<String>>>) -> Self {
         self.ignored_keywords = keywords;
         self
+    }
+
+    pub fn with_excluded_apps(mut self, apps: Arc<RwLock<HashSet<String>>>) -> Self {
+        self.excluded_apps = apps;
+        self
+    }
+
+    pub fn should_ignore_event(&self) -> bool {
+        let guard = self.excluded_apps.read().unwrap_or_else(|e| e.into_inner());
+        crate::privacy::should_ignore_clipboard_event(&guard)
     }
 
     fn matches_ignored_keyword(&self, text: &str) -> bool {
@@ -224,6 +237,7 @@ pub struct WatcherGuard {
     #[cfg(target_os = "windows")]
     thread_id: Arc<std::sync::atomic::AtomicU32>,
     ignored_keywords: Arc<RwLock<Vec<String>>>,
+    excluded_apps: Arc<RwLock<HashSet<String>>>,
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -234,10 +248,12 @@ impl WatcherGuard {
         on_change: Option<OnClipboardChange>,
     ) -> Result<Self, String> {
         let store = ClipboardStore::open(&db_path)?;
-        let initial_ignored = store.load_app_config().ignored_keywords;
-        let ignored_keywords = Arc::new(RwLock::new(initial_ignored));
+        let config = store.load_app_config();
+        let ignored_keywords = Arc::new(RwLock::new(config.ignored_keywords));
+        let excluded_apps = Arc::new(RwLock::new(config.excluded_apps.into_iter().collect()));
         let ingestor = ClipboardIngestor::new(store, suppression, on_change)
-            .with_ignored_keywords(Arc::clone(&ignored_keywords));
+            .with_ignored_keywords(Arc::clone(&ignored_keywords))
+            .with_excluded_apps(Arc::clone(&excluded_apps));
         #[cfg(target_os = "macos")]
         let mut guard = macos::start_watcher(ingestor)?;
         #[cfg(target_os = "windows")]
@@ -247,10 +263,12 @@ impl WatcherGuard {
             let _ = ingestor;
             Self {
                 ignored_keywords: Arc::default(),
+                excluded_apps: Arc::default(),
                 join_handle: None,
             }
         };
         guard.ignored_keywords = ignored_keywords;
+        guard.excluded_apps = excluded_apps;
         Ok(guard)
     }
 
@@ -260,6 +278,14 @@ impl WatcherGuard {
             .ignored_keywords
             .write()
             .unwrap_or_else(|e| e.into_inner()) = keywords;
+    }
+
+    /// Live-updates excluded application names/bundle IDs used by the background watcher thread.
+    pub fn set_excluded_apps(&self, apps: Vec<String>) {
+        *self
+            .excluded_apps
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = apps.into_iter().collect();
     }
 }
 

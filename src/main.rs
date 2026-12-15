@@ -10,8 +10,8 @@ use blip::db::{default_db_path, ClipboardStore};
 #[cfg(target_os = "windows")]
 use blip::hotkey::EguiWakeSink;
 use blip::hotkey::{
-    default_hotkey, parse_hotkey, spawn_hotkey_thread, LiveHotkeyRebinder, UiCommandSink,
-    VisibilityState, CONFIG_KEY_GLOBAL_HOTKEY,
+    cycle_hotkey, default_hotkey, parse_hotkey, spawn_hotkey_thread_with_cycle, LiveHotkeyRebinder,
+    UiCommandSink, VisibilityState, CONFIG_KEY_GLOBAL_HOTKEY,
 };
 use blip::platform::PlatformWindow;
 #[cfg(target_os = "windows")]
@@ -43,6 +43,12 @@ fn run() -> Result<(), String> {
             "failed to register global shortcut ({hotkey}): {err} (is another Blip instance running?)"
         )
     })?;
+    let cycle_hk = cycle_hotkey();
+    let cycle_hotkey_id = if cycle_hk != hotkey && hotkey_manager.register(cycle_hk).is_ok() {
+        cycle_hk.id()
+    } else {
+        0
+    };
 
     let active_hotkey_id = Arc::new(AtomicU32::new(hotkey.id()));
     let hotkey_rebinder =
@@ -111,8 +117,9 @@ fn run() -> Result<(), String> {
                 Arc::new(EguiWakeSink::from_creation_context(cc)),
             );
 
-            let _hotkey_thread = spawn_hotkey_thread(
+            let _hotkey_thread = spawn_hotkey_thread_with_cycle(
                 Arc::clone(&active_hotkey_id),
+                cycle_hotkey_id,
                 Arc::clone(&visibility_for_app),
                 Arc::clone(&sink),
             )?;
@@ -155,6 +162,12 @@ fn run() -> Result<(), String> {
             "failed to register global shortcut ({hotkey}): {err} (is another Blip instance running?)"
         )
     })?;
+    let cycle_hk = cycle_hotkey();
+    let cycle_hotkey_id = if cycle_hk != hotkey && hotkey_manager.register(cycle_hk).is_ok() {
+        cycle_hk.id()
+    } else {
+        0
+    };
 
     let active_hotkey_id = Arc::new(AtomicU32::new(hotkey.id()));
     let hotkey_rebinder =
@@ -179,16 +192,17 @@ fn run() -> Result<(), String> {
 
         let wake_for_watcher = Arc::clone(&wake_hub);
         let sync_for_watcher = sync_handle.clone();
-        let _watcher_guard = WatcherGuard::start(
+        let watcher_guard = Arc::new(WatcherGuard::start(
             db_path,
             Arc::clone(&suppression),
             Some(Arc::new(move |text| {
                 sync_for_watcher.notify_local_copy(text.to_owned());
                 wake_for_watcher.wake_reload();
             })),
-        )?;
-        let _hotkey_thread = spawn_hotkey_thread(
+        )?);
+        let _hotkey_thread = spawn_hotkey_thread_with_cycle(
             Arc::clone(&active_hotkey_id),
+            cycle_hotkey_id,
             Arc::clone(&visibility),
             Arc::clone(&sink),
         )
@@ -213,6 +227,7 @@ fn run() -> Result<(), String> {
                 platform: mac_panel,
                 wake_hub: &wake_hub,
                 sync_handle: Some(sync_handle),
+                watcher: Some(Arc::clone(&watcher_guard)),
                 auto_launch_setter: Some(Box::new(set_auto_launch_enabled)),
                 hotkey_rebinder: Some(Box::new(hotkey_rebinder)),
             },

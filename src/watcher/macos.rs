@@ -192,6 +192,7 @@ pub fn start_watcher(ingestor: ClipboardIngestor) -> Result<WatcherGuard, String
         stop_flag,
         wake_signal,
         ignored_keywords: std::sync::Arc::default(),
+        excluded_apps: std::sync::Arc::default(),
         join_handle: Some(join_handle),
     })
 }
@@ -259,6 +260,10 @@ fn run_macos_watcher_loop(ingestor: &ClipboardIngestor, stop_flag: &AtomicBool, 
                 return false;
             }
             if ingestor.is_change_count_suppressed(current_count) {
+                last_seen_change_count = current_count;
+                return true;
+            }
+            if ingestor.should_ignore_event() {
                 last_seen_change_count = current_count;
                 return true;
             }

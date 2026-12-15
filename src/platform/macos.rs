@@ -253,6 +253,19 @@ declare_class!(
             }
             unsafe { msg_send![super(self), performKeyEquivalent: event] }
         }
+
+        #[method(flagsChanged:)]
+        fn flags_changed(&self, event: &NSEvent) {
+            let delegate: Option<Retained<AnyObject>> = unsafe { msg_send_id![self, delegate] };
+            if let Some(del) = delegate {
+                let responds: Bool =
+                    unsafe { msg_send![&del, respondsToSelector: sel!(blipHandleFlagsChanged:)] };
+                if responds.as_bool() {
+                    let _: () = unsafe { msg_send![&del, blipHandleFlagsChanged: event] };
+                }
+            }
+            let _: () = unsafe { msg_send![super(self), flagsChanged: event] };
+        }
     }
 );
 

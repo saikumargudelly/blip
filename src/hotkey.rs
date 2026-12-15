@@ -1,7 +1,7 @@
 #[cfg(target_os = "windows")]
 use std::collections::HashSet;
 use std::sync::{
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicUsize, Ordering},
     mpsc::RecvError,
     Arc, Mutex,
 };
@@ -30,6 +30,7 @@ pub struct VisibilitySnapshot {
 #[derive(Debug)]
 pub struct VisibilityState {
     inner: Mutex<VisibilitySnapshot>,
+    pending_cycle_taps: AtomicUsize,
 }
 
 impl Default for VisibilityState {
@@ -46,7 +47,29 @@ impl VisibilityState {
                 generation: 0,
                 armed_for_focus_loss: false,
             }),
+            pending_cycle_taps: AtomicUsize::new(0),
         }
+    }
+
+    pub fn push_cycle_tap(&self) {
+        self.pending_cycle_taps.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn take_cycle_taps(&self) -> usize {
+        self.pending_cycle_taps.swap(0, Ordering::AcqRel)
+    }
+
+    /// Shows the panel if currently hidden, returning `true` only when a `hidden -> visible`
+    /// transition occurred.
+    pub fn show(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.visible {
+            return false;
+        }
+        guard.visible = true;
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.armed_for_focus_loss = false;
+        true
     }
 
     pub fn snapshot(&self) -> VisibilitySnapshot {
@@ -131,6 +154,7 @@ impl Win32WindowHandle {
 /// Seam through which both the hotkey listener and UI dismissal paths wake the UI loop.
 pub trait UiCommandSink: Send + Sync {
     fn set_panel_visible(&self, visible: bool);
+    fn trigger_cycle_hotkey(&self) {}
 }
 
 /// Production `UiCommandSink` backed by a cloned `egui::Context` (Windows).
@@ -200,6 +224,10 @@ impl UiCommandSink for EguiWakeSink {
 
         self.ctx.request_repaint();
     }
+
+    fn trigger_cycle_hotkey(&self) {
+        self.ctx.request_repaint();
+    }
 }
 
 /// Blocking source of global hotkey events.
@@ -216,6 +244,11 @@ impl HotkeyEventSource for GlobalHotKeyEventReceiver {
 /// Returns Blip's platform-default global shortcut (`Cmd+Option+V` on macOS, `Ctrl+Alt+V` on Windows).
 pub fn default_hotkey() -> HotKey {
     HotKey::new(Some(CMD_OR_CTRL | Modifiers::ALT), Code::KeyV)
+}
+
+/// Returns the hold-to-cycle global shortcut (`Cmd+Shift+V` on macOS, `Ctrl+Shift+V` on Windows).
+pub fn cycle_hotkey() -> HotKey {
+    HotKey::new(Some(CMD_OR_CTRL | Modifiers::SHIFT), Code::KeyV)
 }
 
 /// Parses a persisted hotkey string (e.g., `"Meta+Shift+KeyV"` or `"Cmd+Option+V"`).
@@ -503,11 +536,36 @@ pub fn run_hotkey_loop<R>(
 ) where
     R: HotkeyEventSource,
 {
+    run_hotkey_loop_with_cycle(receiver, active_hotkey_id, 0, visibility, sink);
+}
+
+/// Blocks on `receiver.recv()` until disconnected, handling both the primary toggle hotkey
+/// and the optional hold-to-cycle hotkey (`cycle_hotkey_id`, `0` to disable).
+pub fn run_hotkey_loop_with_cycle<R>(
+    receiver: &R,
+    active_hotkey_id: &AtomicU32,
+    cycle_hotkey_id: u32,
+    visibility: &VisibilityState,
+    sink: &dyn UiCommandSink,
+) where
+    R: HotkeyEventSource,
+{
     while let Ok(event) = receiver.recv() {
+        if event.state != HotKeyState::Pressed {
+            continue;
+        }
         let expected_id = active_hotkey_id.load(Ordering::Acquire);
-        if event.id == expected_id && event.state == HotKeyState::Pressed {
+        if event.id == expected_id {
             let next_visible = visibility.toggle();
             sink.set_panel_visible(next_visible);
+        } else if cycle_hotkey_id != 0 && event.id == cycle_hotkey_id {
+            let newly_shown = visibility.show();
+            visibility.push_cycle_tap();
+            if newly_shown {
+                sink.set_panel_visible(true);
+            } else {
+                sink.trigger_cycle_hotkey();
+            }
         }
     }
 }
@@ -518,11 +576,27 @@ pub fn spawn_hotkey_thread(
     visibility: Arc<VisibilityState>,
     sink: Arc<dyn UiCommandSink>,
 ) -> std::io::Result<JoinHandle<()>> {
+    spawn_hotkey_thread_with_cycle(active_hotkey_id, 0, visibility, sink)
+}
+
+/// Spawns `blip-hotkey` with both primary toggle and hold-to-cycle hotkey handling.
+pub fn spawn_hotkey_thread_with_cycle(
+    active_hotkey_id: Arc<AtomicU32>,
+    cycle_hotkey_id: u32,
+    visibility: Arc<VisibilityState>,
+    sink: Arc<dyn UiCommandSink>,
+) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("blip-hotkey".to_owned())
         .spawn(move || {
             let receiver = GlobalHotKeyEvent::receiver();
-            run_hotkey_loop(receiver, &active_hotkey_id, &visibility, sink.as_ref());
+            run_hotkey_loop_with_cycle(
+                receiver,
+                &active_hotkey_id,
+                cycle_hotkey_id,
+                &visibility,
+                sink.as_ref(),
+            );
         })
 }
 

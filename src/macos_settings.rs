@@ -55,6 +55,8 @@ pub struct SettingsRefs {
     pub access_open_btn_ptr: usize,
     pub clear_all_btn_ptr: usize,
     pub shortcut_btn_ptr: usize,
+    pub excluded_app_field_ptr: usize,
+    pub excluded_apps_stack_ptr: usize,
 }
 
 impl SettingsRefs {
@@ -83,6 +85,8 @@ impl SettingsRefs {
             access_open_btn_ptr: 0,
             clear_all_btn_ptr: 0,
             shortcut_btn_ptr: 0,
+            excluded_app_field_ptr: 0,
+            excluded_apps_stack_ptr: 0,
         }
     }
 
@@ -131,6 +135,8 @@ impl SettingsRefs {
             self.access_open_btn_ptr,
             self.clear_all_btn_ptr,
             self.shortcut_btn_ptr,
+            self.excluded_app_field_ptr,
+            self.excluded_apps_stack_ptr,
         ];
         for ptr in all_ptrs {
             if ptr != 0 {
@@ -683,6 +689,22 @@ pub fn build_settings_ui(
         &sec_col,
     );
 
+    let excluded_card = make_card(mtm);
+    let excluded_apps_stack = make_vstack(mtm, 8.0);
+    let excluded_app_field = make_input_field(mtm, "App name or bundle ID", 150.0, controller);
+    let add_excluded_btn = make_push_button(mtm, "Add", controller, sel!(addExcludedAppClicked:));
+    let excluded_input_row = make_hstack(mtm, 6.0);
+    unsafe {
+        excluded_input_row.addArrangedSubview(&excluded_app_field);
+        excluded_input_row.addArrangedSubview(&add_excluded_btn);
+        excluded_card.addSubview(&excluded_apps_stack);
+        pin_edges(&excluded_apps_stack, &excluded_card, 12.0);
+        let hdr = make_label_ctrl(mtm, "EXCLUDED APPS", 10.5, &ter_col);
+        hdr.setFont(Some(&NSFont::boldSystemFontOfSize(10.5)));
+        excluded_apps_stack.addArrangedSubview(&hdr);
+        excluded_apps_stack.addArrangedSubview(&excluded_input_row);
+    }
+
     let footer_card = make_card(mtm);
     let footer_inner = make_hstack(mtm, 10.0);
     let ver_lbl = make_label_ctrl(
@@ -699,6 +721,8 @@ pub fn build_settings_ui(
         footer_inner.addArrangedSubview(&quit_btn);
         tab_storage.addArrangedSubview(&stor_card);
         stretch_width(&stor_card, &tab_storage);
+        tab_storage.addArrangedSubview(&excluded_card);
+        stretch_width(&excluded_card, &tab_storage);
         tab_storage.addArrangedSubview(&footer_card);
         stretch_width(&footer_card, &tab_storage);
         tab_storage.setHidden(true);
@@ -735,6 +759,8 @@ pub fn build_settings_ui(
         access_open_btn_ptr: Retained::into_raw(access_open_btn) as usize,
         clear_all_btn_ptr: Retained::into_raw(clear_all_btn) as usize,
         shortcut_btn_ptr: Retained::into_raw(shortcut_pill) as usize,
+        excluded_app_field_ptr: Retained::into_raw(excluded_app_field) as usize,
+        excluded_apps_stack_ptr: Retained::into_raw(excluded_apps_stack) as usize,
     }
 }
 

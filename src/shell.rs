@@ -3,7 +3,9 @@ use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
 
 use crate::classify::{classify_content, ContentBadge};
-use crate::db::{now_epoch_ms, AppConfig, ClipboardEntry, ClipboardStore, SearchMode, TrustedPeer};
+use crate::db::{
+    now_epoch_ms, AppConfig, ClipboardEntry, ClipboardStore, EntryOrigin, SearchMode, TrustedPeer,
+};
 use crate::hotkey::{
     default_hotkey, format_hotkey_display, hotkey_from_egui_chord, serialize_hotkey,
     HotkeyRebinder, UiCommandSink, VisibilityState, CONFIG_KEY_GLOBAL_HOTKEY,
@@ -11,7 +13,10 @@ use crate::hotkey::{
 use crate::paste::{
     clear_os_clipboard, spawn_paste_background, ArboardClipboardWriter, ClipboardWriter,
 };
-use crate::picker::{reclaim_idle_memory, PickerState};
+use crate::picker::{
+    bump_history_revision, reclaim_idle_memory, CycleReleaseOutcome, PickerState,
+    PopupInteractionState, PopupMode,
+};
 use crate::platform::PlatformWindow;
 use crate::sync::{parse_slash_command, SlashCommand, SyncGuard, SyncHandle};
 use crate::watcher::{SuppressionRegistry, WatcherGuard};
@@ -24,6 +29,7 @@ pub const PREFS_HEIGHT: f32 = 520.0;
 const HIDDEN_IDLE_SIZE: [f32; 2] = [1.0, 1.0];
 const OFFSCREEN_IDLE_POS: [f32; 2] = [-10_000.0, -10_000.0];
 const SEARCH_INPUT_ID: &str = "blip_search_input";
+const INLINE_EDIT_ID: &str = "blip_inline_edit_input";
 pub const GLASS_CORNER_RADIUS: f32 = 20.0;
 const ROW_CORNER_RADIUS: f32 = 12.0;
 const FOOTER_HEIGHT: f32 = 28.0;
@@ -230,6 +236,7 @@ pub struct BlipApp {
     cached_trusted_peers: Vec<TrustedPeer>,
     cached_db_count: usize,
     picker: PickerState,
+    interaction: PopupInteractionState,
     paste_in_flight: Arc<AtomicBool>,
     paste_launcher: PasteLauncher,
     clipboard_clearer: ClipboardClearer,
@@ -242,6 +249,7 @@ pub struct BlipApp {
     recording_hotkey: bool,
     recorded_hotkey_draft: Option<HotKey>,
     ignore_input: String,
+    excluded_app_input: String,
     pair_target_input: String,
     pair_pin_input: String,
     query: String,
@@ -320,6 +328,7 @@ impl BlipApp {
             cached_trusted_peers: Vec::new(),
             cached_db_count: 0,
             picker,
+            interaction: PopupInteractionState::default(),
             paste_in_flight: Arc::new(AtomicBool::new(false)),
             paste_launcher,
             clipboard_clearer: Box::new(clear_os_clipboard),
@@ -332,6 +341,7 @@ impl BlipApp {
             recording_hotkey: false,
             recorded_hotkey_draft: None,
             ignore_input: String::new(),
+            excluded_app_input: String::new(),
             pair_target_input: String::new(),
             pair_pin_input: String::new(),
             query: String::new(),
@@ -354,6 +364,7 @@ impl BlipApp {
     fn clear_settings_transient_state(&mut self) {
         self.cached_trusted_peers = Vec::new();
         self.ignore_input = String::new();
+        self.excluded_app_input = String::new();
         self.pair_target_input = String::new();
         self.pair_pin_input = String::new();
         self.recorded_hotkey_draft = None;
@@ -442,6 +453,7 @@ impl BlipApp {
                 self.pending_idle_trim_at = Some(Instant::now() + Duration::from_millis(150));
                 self.query = String::new();
                 self.clear_settings_transient_state();
+                self.interaction.reset();
                 self.picker.clear_for_idle();
                 self.platform.hide_and_restore_focus(true);
             }
@@ -489,11 +501,48 @@ impl BlipApp {
             self.refresh_trusted_peers();
         }
 
+        let cycle_taps = self.visibility.take_cycle_taps();
+        if cycle_taps > 0 {
+            let count = self.picker.filtered_len();
+            let mut remaining = cycle_taps;
+            if !self.interaction.is_cycling() {
+                self.interaction.start_cycling();
+                remaining = remaining.saturating_sub(1);
+            }
+            let mut idx = match self.interaction.mode {
+                PopupMode::Cycling { index, .. } => index,
+                PopupMode::Normal => 0,
+            };
+            for _ in 0..remaining {
+                idx = self.interaction.step_cycle(count);
+            }
+            self.picker.set_selected_index(idx);
+        }
+
+        if self.interaction.is_cycling() {
+            let mods = ctx.input(|i| i.modifiers);
+            if !(mods.command && mods.shift) {
+                if let CycleReleaseOutcome::PasteIndex(idx) =
+                    self.interaction.on_cycle_modifiers_released()
+                {
+                    self.picker.set_selected_index(idx);
+                    if let Some(payload) = self.picker.selected_entry().map(|e| e.content.clone()) {
+                        self.paste_or_copy_payload(snap.generation, payload);
+                        return;
+                    }
+                }
+            }
+        }
+
         let (
             escape_pressed,
             toggle_prefs_key,
+            edit_key,
+            commit_edit_key,
             up,
             down,
+            shift_up,
+            shift_down,
             delete_item,
             enter_pressed,
             quick_paste_idx,
@@ -502,10 +551,14 @@ impl BlipApp {
         ) = ctx.input_mut(|i| {
             let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             let prefs_key = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma);
+            let edit_key = i.consume_key(egui::Modifiers::COMMAND, egui::Key::E);
+            let commit_edit_key = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
             let up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
                 || i.consume_key(egui::Modifiers::CTRL, egui::Key::P);
             let down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
                 || i.consume_key(egui::Modifiers::CTRL, egui::Key::N);
+            let shift_up = i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp);
+            let shift_down = i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown);
             #[cfg(target_os = "macos")]
             let del = i.consume_key(egui::Modifiers::MAC_CMD, egui::Key::Backspace)
                 || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backspace);
@@ -535,7 +588,19 @@ impl BlipApp {
             let typed = i.events.iter().any(|e| matches!(e, egui::Event::Text(_)));
             let focused = i.viewport().focused;
             (
-                esc, prefs_key, up, down, del, enter, quick_idx, typed, focused,
+                esc,
+                prefs_key,
+                edit_key,
+                commit_edit_key,
+                up,
+                down,
+                shift_up,
+                shift_down,
+                del,
+                enter,
+                quick_idx,
+                typed,
+                focused,
             )
         });
 
@@ -558,6 +623,10 @@ impl BlipApp {
                     self.set_preferences_open(ctx, false);
                     return;
                 }
+                if self.interaction.is_editing() {
+                    self.interaction.cancel_edit();
+                    return;
+                }
                 self.dismiss_from_ui(snap.generation, true);
                 return;
             }
@@ -575,41 +644,96 @@ impl BlipApp {
             }
 
             if !self.show_preferences {
-                if up {
-                    self.picker.move_selection(-1);
-                }
-                if down {
-                    self.picker.move_selection(1);
-                }
-                if delete_item {
-                    let _ = self.picker.delete_selected(&self.store, &self.query);
-                    self.cached_db_count = self.store.count().unwrap_or(0);
-                }
+                if self.interaction.is_editing() {
+                    if commit_edit_key {
+                        let edited = std::mem::take(&mut self.interaction.edit_buffer);
+                        self.interaction.cancel_edit();
+                        if !edited.is_empty() {
+                            if self
+                                .store
+                                .insert_entry(&edited, now_epoch_ms(), EntryOrigin::Local)
+                                .is_ok()
+                            {
+                                bump_history_revision();
+                            }
+                            self.paste_or_copy_payload(snap.generation, edited);
+                        } else {
+                            self.dismiss_from_ui(snap.generation, true);
+                        }
+                        return;
+                    }
+                } else {
+                    if edit_key && !self.interaction.is_cycling() {
+                        if let Some(entry) = self.picker.selected_entry().cloned() {
+                            if self.interaction.try_start_edit_entry(&entry) {
+                                ctx.memory_mut(|m| m.request_focus(egui::Id::new(INLINE_EDIT_ID)));
+                            }
+                        }
+                    }
+                    if up {
+                        self.picker.move_selection(-1);
+                    }
+                    if down {
+                        self.picker.move_selection(1);
+                    }
+                    if !self.interaction.is_cycling() {
+                        if shift_up {
+                            self.picker.move_selection(-1);
+                            if let Some(id) = self.picker.selected_entry().map(|e| e.id) {
+                                self.interaction.toggle_queue_id(id);
+                            }
+                        }
+                        if shift_down {
+                            self.picker.move_selection(1);
+                            if let Some(id) = self.picker.selected_entry().map(|e| e.id) {
+                                self.interaction.toggle_queue_id(id);
+                            }
+                        }
+                    }
+                    if delete_item {
+                        let _ = self.picker.delete_selected(&self.store, &self.query);
+                        self.cached_db_count = self.store.count().unwrap_or(0);
+                    }
 
-                if self.config.show_quick_paste_numbers {
-                    if let Some(idx) = quick_paste_idx {
-                        let quick_payload = self
-                            .picker
-                            .filtered_entries()
-                            .nth(idx)
-                            .map(|(_, entry)| entry.content.clone());
-                        if let Some(payload) = quick_payload {
+                    if self.config.show_quick_paste_numbers {
+                        if let Some(idx) = quick_paste_idx {
+                            let quick_payload = self
+                                .picker
+                                .filtered_entries()
+                                .nth(idx)
+                                .map(|(_, entry)| entry.content.clone());
+                            if let Some(payload) = quick_payload {
+                                self.paste_or_copy_payload(snap.generation, payload);
+                                return;
+                            }
+                        }
+                    }
+
+                    if enter_pressed {
+                        if let Some(cmd) = parse_slash_command(&self.query) {
+                            self.handle_slash_command(cmd);
+                            self.query.clear();
+                            self.picker.refilter("");
+                            return;
+                        }
+                        if !self.interaction.selected_queue.is_empty() {
+                            let joined = self
+                                .picker
+                                .build_multi_paste_payload(&self.interaction.selected_queue);
+                            self.interaction.reset();
+                            if let Some(payload) = joined {
+                                self.paste_or_copy_payload(snap.generation, payload);
+                            } else {
+                                self.dismiss_from_ui(snap.generation, true);
+                            }
+                            return;
+                        }
+                        if let Some(payload) =
+                            self.picker.selected_entry().map(|e| e.content.clone())
+                        {
                             self.paste_or_copy_payload(snap.generation, payload);
                             return;
                         }
-                    }
-                }
-
-                if enter_pressed {
-                    if let Some(cmd) = parse_slash_command(&self.query) {
-                        self.handle_slash_command(cmd);
-                        self.query.clear();
-                        self.picker.refilter("");
-                        return;
-                    }
-                    if let Some(payload) = self.picker.selected_entry().map(|e| e.content.clone()) {
-                        self.paste_or_copy_payload(snap.generation, payload);
-                        return;
                     }
                 }
             }
@@ -760,6 +884,7 @@ impl BlipApp {
                                     self.picker.refilter(&self.query);
                                 }
                                 if !self.recording_hotkey
+                                    && !self.interaction.is_editing()
                                     && (!response.has_focus() || has_text_input)
                                 {
                                     ui.memory_mut(|m| m.request_focus(search_id));
@@ -891,6 +1016,35 @@ impl BlipApp {
 
                 if self.show_preferences {
                     self.render_preferences_body(ui, list_height, dark_mode, &palette);
+                } else if self.interaction.is_editing() {
+                    let edit_id = egui::Id::new(INLINE_EDIT_ID);
+                    ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
+                        let editor_h = (list_height - 24.0).max(40.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(editor_h)
+                            .show(ui, |ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::multiline(&mut self.interaction.edit_buffer)
+                                        .id(edit_id)
+                                        .font(egui::FontId::proportional(13.0))
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(8),
+                                );
+                                if !resp.has_focus() {
+                                    ui.memory_mut(|m| m.request_focus(edit_id));
+                                }
+                            });
+                        ui.add_space(4.0);
+                        #[cfg(target_os = "macos")]
+                        let hint = "⌘↵ Paste · Esc Cancel";
+                        #[cfg(not(target_os = "macos"))]
+                        let hint = "Ctrl+↵ Paste · Esc Cancel";
+                        ui.label(
+                            egui::RichText::new(hint)
+                                .size(11.5)
+                                .color(palette.text_muted),
+                        );
+                    });
                 } else if self.picker.filtered_entries().next().is_none() {
                     if let Some((w, h)) =
                         ctx.input(|i| i.viewport().inner_rect.map(|r| (r.width(), r.height())))
@@ -1028,7 +1182,19 @@ impl BlipApp {
 
                                 let preview = single_line_preview(&entry.content, 64);
                                 let mut right_cursor_x = rect.right() - 8.0;
-                                if self.config.show_quick_paste_numbers && row_idx < 9 {
+                                if let Some(qpos) = self.interaction.queue_position(entry.id) {
+                                    let badge_galley = ui.painter().layout_no_wrap(
+                                        format!("#{}", qpos + 1),
+                                        egui::FontId::proportional(12.0),
+                                        palette.accent_text,
+                                    );
+                                    let pos = egui::pos2(
+                                        right_cursor_x - badge_galley.size().x,
+                                        rect.center().y - badge_galley.size().y * 0.5,
+                                    );
+                                    right_cursor_x = pos.x - 8.0;
+                                    ui.painter().galley(pos, badge_galley, palette.accent_text);
+                                } else if self.config.show_quick_paste_numbers && row_idx < 9 {
                                     #[cfg(target_os = "macos")]
                                     let shortcut = format!("⌘ {}", row_idx + 1);
                                     #[cfg(not(target_os = "macos"))]
@@ -1890,6 +2056,80 @@ impl BlipApp {
                 .save_ignored_keywords(&self.config.ignored_keywords);
             if let Some(ref watcher) = self.watcher {
                 watcher.set_ignored_keywords(self.config.ignored_keywords.clone());
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new("Excluded Apps")
+                .size(13.0)
+                .strong()
+                .color(palette.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.excluded_app_input)
+                    .hint_text("App name or executable…")
+                    .desired_width(260.0),
+            );
+            ui.add_space(6.0);
+            if ui
+                .button("Add")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                let candidate = self.excluded_app_input.trim().to_owned();
+                if !candidate.is_empty()
+                    && !self
+                        .config
+                        .excluded_apps
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&candidate))
+                {
+                    self.config.excluded_apps.push(candidate);
+                    let _ = self.store.save_excluded_apps(&self.config.excluded_apps);
+                    if let Some(ref watcher) = self.watcher {
+                        watcher.set_excluded_apps(self.config.excluded_apps.clone());
+                    }
+                }
+                self.excluded_app_input.clear();
+            }
+        });
+        ui.add_space(8.0);
+        let mut remove_app_idx = None;
+        for (idx, app) in self.config.excluded_apps.iter().enumerate() {
+            egui::Frame {
+                fill: capsule_bg,
+                rounding: egui::Rounding::same(5.0),
+                inner_margin: egui::Margin::symmetric(8.0, 4.0),
+                ..Default::default()
+            }
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(app)
+                            .size(12.5)
+                            .color(palette.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Remove")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            remove_app_idx = Some(idx);
+                        }
+                    });
+                });
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(idx) = remove_app_idx {
+            self.config.excluded_apps.remove(idx);
+            let _ = self.store.save_excluded_apps(&self.config.excluded_apps);
+            if let Some(ref watcher) = self.watcher {
+                watcher.set_excluded_apps(self.config.excluded_apps.clone());
             }
         }
     }

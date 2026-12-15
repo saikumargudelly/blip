@@ -1,6 +1,6 @@
 [package]
 name = "blip"
-version = "0.2.9"
+version = "0.3.0"
 edition = "2021"
 description = "Ultra-lightweight keyboard-driven clipboard manager and LAN sync utility"
 
@@ -8,7 +8,8 @@ description = "Ultra-lightweight keyboard-driven clipboard manager and LAN sync 
 global-hotkey = "0.5"
 arboard = { version = "3.4", default-features = false }
 enigo = "0.2"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.31", features = ["bundled-sqlcipher"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 nucleo-matcher = "0.3"
 blake2 = "0.10"
 mdns-sd = "0.22"
@@ -68,11 +69,13 @@ objc2-app-kit = { version = "0.2", features = [
     "NSTableView",
     "NSText",
     "NSTextField",
+    "NSTextView",
     "NSTrackingArea",
     "NSUserInterfaceLayout",
     "NSView",
     "NSVisualEffectView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -93,10 +96,13 @@ windows = { version = "0.57", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rusqlite = { version = "0.31", features = ["bundled-sqlcipher-vendored-openssl"] }
+
 [package.metadata.bundle]
 name = "Blip"
 identifier = "com.blip.app"
-version = "0.2.9"
+version = "0.3.0"
 icon = ["packaging/blip.icns"]
 short_description = "Ultra-lightweight keyboard-driven clipboard manager and LAN sync utility"
 

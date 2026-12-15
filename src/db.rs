@@ -46,6 +46,7 @@ pub struct AppConfig {
     pub show_menu_bar_icon: bool,
     pub show_sync_footer: bool,
     pub ignored_keywords: Vec<String>,
+    pub excluded_apps: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -59,6 +60,7 @@ impl Default for AppConfig {
             show_menu_bar_icon: true,
             show_sync_footer: true,
             ignored_keywords: Vec::new(),
+            excluded_apps: crate::privacy::default_excluded_apps(),
         }
     }
 }
@@ -180,13 +182,25 @@ pub struct ClipboardStore {
 
 impl ClipboardStore {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let hex_key = crate::storage::keystore::get_or_create_db_key()?;
+        Self::open_with_key(path, &hex_key)
+    }
+
+    pub fn open_with_key(path: &Path, hex_key: &str) -> Result<Self, String> {
+        if !crate::storage::keystore::is_valid_hex_key(hex_key) {
+            return Err("invalid SQLCipher database key format".to_owned());
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create db directory: {e}"))?;
             }
         }
+        if is_plaintext_sqlite(path)? {
+            migrate_plaintext_to_sqlcipher(path, hex_key)?;
+        }
         let conn = Connection::open(path).map_err(|e| format!("failed to open sqlite db: {e}"))?;
+        apply_sqlcipher_pragmas(&conn, hex_key)?;
         Self::init_connection(conn)
     }
 
@@ -211,7 +225,7 @@ impl ClipboardStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 2000;
-            PRAGMA cache_size = -512;
+            PRAGMA cache_size = -2000;
             PRAGMA mmap_size = 0;
 
             CREATE TABLE IF NOT EXISTS entries (
@@ -626,6 +640,14 @@ impl ClipboardStore {
                 .map(ToOwned::to_owned)
                 .collect();
         }
+        if let Ok(Some(v)) = self.get_config("excluded_apps") {
+            cfg.excluded_apps = v
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
         cfg
     }
 
@@ -650,6 +672,16 @@ impl ClipboardStore {
             .collect::<Vec<_>>()
             .join("\n");
         self.set_config("ignored_keywords", &joined)
+    }
+
+    pub fn save_excluded_apps(&self, apps: &[String]) -> Result<(), String> {
+        let joined = apps
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.set_config("excluded_apps", &joined)
     }
 
     pub fn save_identity(
@@ -805,6 +837,101 @@ impl ClipboardStore {
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
             .map_err(|e| format!("pragma busy_timeout failed: {e}"))
     }
+
+    /// Releases unused SQLite/SQLCipher page-cache memory back to the allocator.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+}
+
+const SQLITE_PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+fn apply_sqlcipher_pragmas(conn: &Connection, hex_key: &str) -> Result<(), String> {
+    if !crate::storage::keystore::is_valid_hex_key(hex_key) {
+        return Err("invalid SQLCipher database key format".to_owned());
+    }
+    let pragmas = format!(
+        "PRAGMA key = \"x'{hex_key}'\";
+         PRAGMA cipher_memory_security = ON;
+         PRAGMA journal_mode = WAL;
+         PRAGMA cache_size = -2000;"
+    );
+    conn.execute_batch(&pragmas)
+        .map_err(|e| format!("failed to apply SQLCipher pragmas: {e}"))
+}
+
+fn is_plaintext_sqlite(path: &Path) -> Result<bool, String> {
+    use std::io::Read as _;
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(false);
+    };
+    if meta.len() < SQLITE_PLAINTEXT_HEADER.len() as u64 {
+        return Ok(false);
+    }
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("failed to inspect db header: {e}"))?;
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header)
+        .map_err(|e| format!("failed to read db header: {e}"))?;
+    Ok(&header == SQLITE_PLAINTEXT_HEADER)
+}
+
+fn path_with_appended_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn remove_wal_sidecars(path: &Path) {
+    let _ = std::fs::remove_file(path_with_appended_suffix(path, "-wal"));
+    let _ = std::fs::remove_file(path_with_appended_suffix(path, "-shm"));
+}
+
+fn migrate_plaintext_to_sqlcipher(path: &Path, hex_key: &str) -> Result<(), String> {
+    let tmp_path = path_with_appended_suffix(path, ".enc.tmp");
+    let bak_path = path_with_appended_suffix(path, ".plaintext.bak");
+    let _ = std::fs::remove_file(&tmp_path);
+    remove_wal_sidecars(&tmp_path);
+
+    {
+        let plain_conn = Connection::open(path)
+            .map_err(|e| format!("failed to open plaintext db for migration: {e}"))?;
+        let tmp_str = tmp_path
+            .to_str()
+            .ok_or_else(|| "temporary encrypted db path is not valid UTF-8".to_owned())?;
+        let attach_sql = format!("ATTACH DATABASE ?1 AS encrypted KEY \"x'{hex_key}'\";");
+        plain_conn
+            .execute(&attach_sql, params![tmp_str])
+            .map_err(|e| format!("failed to attach temporary encrypted db: {e}"))?;
+        plain_conn
+            .execute_batch("SELECT sqlcipher_export('encrypted'); DETACH DATABASE encrypted;")
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("failed to export plaintext db to SQLCipher: {e}")
+            })?;
+    }
+
+    {
+        let verify_conn = Connection::open(&tmp_path)
+            .map_err(|e| format!("failed to open migrated db for verification: {e}"))?;
+        apply_sqlcipher_pragmas(&verify_conn, hex_key)?;
+        let integrity: String = verify_conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .map_err(|e| format!("migrated db integrity_check failed: {e}"))?;
+        if integrity != "ok" {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("migrated db failed integrity check: {integrity}"));
+        }
+    }
+
+    std::fs::copy(path, &bak_path)
+        .map_err(|e| format!("failed to create plaintext backup before swap: {e}"))?;
+    remove_wal_sidecars(path);
+    remove_wal_sidecars(&tmp_path);
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("failed to swap encrypted db into place: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -967,7 +1094,16 @@ mod tests {
         store
             .save_ignored_keywords(&["secret-token".to_owned(), "com.1password".to_owned()])
             .unwrap();
+        store
+            .save_excluded_apps(&["1Password".to_owned(), "CustomVault".to_owned()])
+            .unwrap();
         let loaded = store.load_app_config();
+        assert_eq!(
+            loaded.excluded_apps,
+            vec!["1Password".to_owned(), "CustomVault".to_owned()]
+        );
+        store.save_excluded_apps(&[]).unwrap();
+        assert!(store.load_app_config().excluded_apps.is_empty());
         assert_eq!(loaded.history_limit, 50);
         assert_eq!(loaded.search_mode, SearchMode::StartsWith);
         assert!(!loaded.paste_automatically);
@@ -1089,5 +1225,52 @@ mod tests {
         assert!((total_bytes as usize) <= MAX_IMAGE_BUDGET_BYTES);
         assert!(!store.has_hash("img-0").unwrap());
         assert!(store.has_hash("img-20").unwrap());
+    }
+
+    #[test]
+    fn sqlcipher_migrates_plaintext_db_and_rejects_wrong_key() {
+        let dir = std::env::temp_dir().join(format!("blip_sqlcipher_test_{}", std::process::id()));
+        let db_file = dir.join("blip.db");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Create a legacy plaintext SQLite database with existing data.
+        {
+            let plain_conn = Connection::open(&db_file).unwrap();
+            let plain_store = ClipboardStore::init_connection(plain_conn).unwrap();
+            plain_store
+                .insert_entry("legacy-plaintext-clip", 42_000, EntryOrigin::Local)
+                .unwrap();
+            plain_store.set_config("device_name", "LegacyMac").unwrap();
+        }
+        assert!(is_plaintext_sqlite(&db_file).unwrap());
+
+        // Opening with a key migrates the plaintext DB to SQLCipher and preserves data + backup.
+        let key = crate::storage::keystore::generate_hex_key();
+        {
+            let enc_store = ClipboardStore::open_with_key(&db_file, &key).unwrap();
+            assert!(!is_plaintext_sqlite(&db_file).unwrap());
+            assert!(path_with_appended_suffix(&db_file, ".plaintext.bak").exists());
+            let entries = enc_store.list_recent(10).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].content, "legacy-plaintext-clip");
+            assert_eq!(
+                enc_store.get_config("device_name").unwrap().as_deref(),
+                Some("LegacyMac")
+            );
+            let cache_size: i64 = enc_store
+                .conn
+                .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cache_size, -2000);
+        }
+
+        // Re-opening with the wrong key must fail; re-opening with the right key succeeds.
+        let wrong_key = crate::storage::keystore::generate_hex_key();
+        assert!(ClipboardStore::open_with_key(&db_file, &wrong_key).is_err());
+
+        let reopened = ClipboardStore::open_with_key(&db_file, &key).unwrap();
+        assert_eq!(reopened.count().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,8 +8,10 @@ pub mod macos_ui;
 pub mod paste;
 pub mod picker;
 pub mod platform;
+pub mod privacy;
 #[cfg(target_os = "windows")]
 pub mod shell;
+pub mod storage;
 pub mod sync;
 pub mod ui_metrics;
 pub mod watcher;

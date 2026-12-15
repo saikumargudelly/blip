@@ -105,6 +105,18 @@ mod tests {
         };
         let (x3, y3) = clamp_origin_to_work_area(250.0, 150.0, 480.0, 360.0, tiny);
         assert_eq!((x3, y3), (100.0, 50.0));
+
+        // Negative secondary monitor coordinates clamp cleanly within negative bounds.
+        let secondary = WorkArea {
+            min_x: -1920.0,
+            min_y: -1080.0,
+            max_x: 0.0,
+            max_y: 0.0,
+        };
+        let (x4, y4) = clamp_origin_to_work_area(-100.0, -100.0, 340.0, 520.0, secondary);
+        assert_eq!((x4, y4), (-340.0, -520.0));
+        let (x5, y5) = clamp_origin_to_work_area(-2000.0, -1200.0, 340.0, 520.0, secondary);
+        assert_eq!((x5, y5), (-1920.0, -1080.0));
     }
 
     #[test]

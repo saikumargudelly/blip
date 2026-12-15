@@ -70,6 +70,7 @@ pub fn start_watcher(ingestor: ClipboardIngestor) -> Result<WatcherGuard, String
     Ok(WatcherGuard {
         thread_id,
         ignored_keywords: std::sync::Arc::default(),
+        excluded_apps: std::sync::Arc::default(),
         join_handle: Some(join_handle),
     })
 }
@@ -205,6 +206,9 @@ fn handle_clipboard_update(
     fmt_can_include: u32,
     ingestor: &ClipboardIngestor,
 ) {
+    if ingestor.should_ignore_event() {
+        return;
+    }
     let Some(_clipboard_guard) = open_clipboard_with_retry(hwnd) else {
         return;
     };

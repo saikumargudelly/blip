@@ -1,9 +1,151 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::db::{ClipboardEntry, ClipboardStore, SearchMode, MAX_HISTORY_ITEMS};
+
+pub const CYCLE_HOLD_THRESHOLD: Duration = Duration::from_millis(180);
+
+/// Active interaction mode of the clipboard popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PopupMode {
+    #[default]
+    Normal,
+    Cycling {
+        index: usize,
+        opened_at: Instant,
+        tap_count: usize,
+    },
+}
+
+/// Outcome of releasing the hold-to-cycle modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CycleReleaseOutcome {
+    Noop,
+    StayOpenNormal,
+    PasteIndex(usize),
+}
+
+/// Shared popup interaction state for Hold-to-Cycle (`Cmd/Ctrl+Shift+V`),
+/// Sequential Multi-Paste (`Shift+Up/Down`), and Inline Edit (`Cmd/Ctrl+E`).
+#[derive(Debug, Default)]
+pub struct PopupInteractionState {
+    pub mode: PopupMode,
+    pub selected_queue: Vec<i64>,
+    pub editing_id: Option<i64>,
+    pub edit_buffer: String,
+}
+
+impl PopupInteractionState {
+    pub fn is_cycling(&self) -> bool {
+        matches!(self.mode, PopupMode::Cycling { .. })
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing_id.is_some()
+    }
+
+    pub fn start_edit(&mut self, id: i64, text: &str) {
+        self.mode = PopupMode::Normal;
+        self.selected_queue.clear();
+        self.editing_id = Some(id);
+        self.edit_buffer = text.to_owned();
+    }
+
+    /// Starts inline editing only if `entry` is a text item (ignores images/non-text).
+    pub fn try_start_edit_entry(&mut self, entry: &ClipboardEntry) -> bool {
+        if entry.is_image {
+            return false;
+        }
+        self.start_edit(entry.id, &entry.content);
+        true
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.editing_id = None;
+        self.edit_buffer.clear();
+    }
+
+    pub fn start_cycling(&mut self) {
+        self.start_cycling_at(Instant::now());
+    }
+
+    pub fn start_cycling_at(&mut self, opened_at: Instant) {
+        self.selected_queue.clear();
+        self.mode = PopupMode::Cycling {
+            index: 0,
+            opened_at,
+            tap_count: 1,
+        };
+    }
+
+    pub fn step_cycle(&mut self, visible_len: usize) -> usize {
+        match self.mode {
+            PopupMode::Cycling {
+                index,
+                opened_at,
+                tap_count,
+            } => {
+                let next = if visible_len == 0 {
+                    0
+                } else {
+                    (index + 1) % visible_len
+                };
+                self.mode = PopupMode::Cycling {
+                    index: next,
+                    opened_at,
+                    tap_count: tap_count + 1,
+                };
+                next
+            }
+            PopupMode::Normal => {
+                self.start_cycling();
+                0
+            }
+        }
+    }
+
+    pub fn on_cycle_modifiers_released(&mut self) -> CycleReleaseOutcome {
+        self.on_cycle_modifiers_released_at(Instant::now())
+    }
+
+    pub fn on_cycle_modifiers_released_at(&mut self, now: Instant) -> CycleReleaseOutcome {
+        let PopupMode::Cycling {
+            index,
+            opened_at,
+            tap_count,
+        } = self.mode
+        else {
+            return CycleReleaseOutcome::Noop;
+        };
+        self.mode = PopupMode::Normal;
+        if tap_count > 1 || now.saturating_duration_since(opened_at) > CYCLE_HOLD_THRESHOLD {
+            CycleReleaseOutcome::PasteIndex(index)
+        } else {
+            CycleReleaseOutcome::StayOpenNormal
+        }
+    }
+
+    pub fn toggle_queue_id(&mut self, id: i64) {
+        if let Some(pos) = self.selected_queue.iter().position(|&queued| queued == id) {
+            self.selected_queue.remove(pos);
+        } else {
+            self.selected_queue.push(id);
+        }
+    }
+
+    pub fn queue_position(&self, id: i64) -> Option<usize> {
+        self.selected_queue.iter().position(|&queued| queued == id)
+    }
+
+    pub fn reset(&mut self) {
+        self.mode = PopupMode::Normal;
+        self.selected_queue.clear();
+        self.cancel_edit();
+    }
+}
 
 /// Monotonic revision counter incremented whenever clipboard history is mutated.
 pub static HISTORY_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -202,6 +344,28 @@ impl PickerState {
     pub fn clear(&mut self) {
         self.clear_for_idle();
     }
+
+    pub fn set_selected_index(&mut self, idx: usize) {
+        self.selected = idx;
+        self.clamp_selection();
+    }
+
+    /// Joins queued text entries in exact queue order with `"\n"`, skipping non-text items.
+    pub fn build_multi_paste_payload(&self, queue_ids: &[i64]) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        for &id in queue_ids {
+            if let Some(entry) = self.entries.iter().find(|e| e.id == id) {
+                if !entry.is_image && !entry.content.is_empty() {
+                    parts.push(entry.content.as_str());
+                }
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        }
+    }
 }
 
 fn image_matches_query(entry: &ClipboardEntry, needle_lower: &str) -> bool {
@@ -344,5 +508,114 @@ mod tests {
         assert_eq!(store.count().unwrap(), 1);
         assert_eq!(picker.filtered_len(), 1);
         assert_eq!(picker.selected_entry().unwrap().content, "alpha");
+    }
+
+    #[test]
+    fn cycling_quick_tap_stays_open_normal_and_hold_or_multitap_pastes() {
+        let mut interaction = PopupInteractionState::default();
+        let t0 = Instant::now();
+
+        // Quick tap-and-release (tap_count == 1, elapsed <= 180ms) -> StayOpenNormal.
+        interaction.start_cycling_at(t0);
+        assert!(interaction.is_cycling());
+        assert_eq!(
+            interaction.on_cycle_modifiers_released_at(t0 + Duration::from_millis(80)),
+            CycleReleaseOutcome::StayOpenNormal
+        );
+        assert!(!interaction.is_cycling());
+
+        // Single tap held longer than 180ms -> PasteIndex(0).
+        interaction.start_cycling_at(t0);
+        assert_eq!(
+            interaction.on_cycle_modifiers_released_at(t0 + Duration::from_millis(220)),
+            CycleReleaseOutcome::PasteIndex(0)
+        );
+        assert!(!interaction.is_cycling());
+
+        // Multi-tap wraps around visible_len and pastes the highlighted index.
+        interaction.start_cycling_at(t0);
+        assert_eq!(interaction.step_cycle(3), 1);
+        assert_eq!(interaction.step_cycle(3), 2);
+        assert_eq!(interaction.step_cycle(3), 0);
+        assert_eq!(
+            interaction.on_cycle_modifiers_released_at(t0 + Duration::from_millis(90)),
+            CycleReleaseOutcome::PasteIndex(0)
+        );
+        assert!(!interaction.is_cycling());
+    }
+
+    #[test]
+    fn selected_queue_toggles_preserves_order_and_builds_newline_payload() {
+        let mut picker = PickerState::new();
+        let mut img = make_entry(99, "[Image]", 400);
+        img.is_image = true;
+        picker.set_entries_for_test(
+            vec![
+                make_entry(10, "first line", 300),
+                img,
+                make_entry(20, "second line", 200),
+                make_entry(30, "third line", 100),
+            ],
+            "",
+        );
+
+        let mut interaction = PopupInteractionState::default();
+        interaction.toggle_queue_id(30);
+        interaction.toggle_queue_id(10);
+        interaction.toggle_queue_id(99);
+        interaction.toggle_queue_id(20);
+        // Toggling 10 again removes it while preserving order of remaining items.
+        interaction.toggle_queue_id(10);
+
+        assert_eq!(interaction.selected_queue, vec![30, 99, 20]);
+        assert_eq!(interaction.queue_position(30), Some(0));
+        assert_eq!(interaction.queue_position(20), Some(2));
+        assert_eq!(interaction.queue_position(10), None);
+
+        // Non-text (image) items are skipped gracefully without panicking.
+        let payload = picker
+            .build_multi_paste_payload(&interaction.selected_queue)
+            .unwrap();
+        assert_eq!(payload, "third line\nsecond line");
+
+        interaction.reset();
+        assert!(interaction.selected_queue.is_empty());
+        assert_eq!(interaction.mode, PopupMode::Normal);
+    }
+
+    #[test]
+    fn inline_edit_transitions_clear_queue_reject_images_and_reset_on_hide() {
+        let mut interaction = PopupInteractionState::default();
+        interaction.toggle_queue_id(10);
+        assert_eq!(interaction.selected_queue, vec![10]);
+
+        // Non-text (image) entries cannot enter text-edit mode.
+        let mut img = make_entry(99, "[Image]", 200);
+        img.is_image = true;
+        assert!(!interaction.try_start_edit_entry(&img));
+        assert!(!interaction.is_editing());
+        assert_eq!(interaction.selected_queue, vec![10]);
+
+        // Text entry enters edit mode and clears selected_queue.
+        let txt = make_entry(42, "hello world", 300);
+        assert!(interaction.try_start_edit_entry(&txt));
+        assert!(interaction.is_editing());
+        assert_eq!(interaction.editing_id, Some(42));
+        assert_eq!(interaction.edit_buffer, "hello world");
+        assert!(interaction.selected_queue.is_empty());
+
+        // cancel_edit clears editing_id and edit_buffer.
+        interaction.edit_buffer.push_str(" edited");
+        interaction.cancel_edit();
+        assert!(!interaction.is_editing());
+        assert_eq!(interaction.editing_id, None);
+        assert!(interaction.edit_buffer.is_empty());
+
+        // reset() on popup hide also clears active edit state.
+        interaction.start_edit(42, "unsaved edit");
+        assert!(interaction.is_editing());
+        interaction.reset();
+        assert!(!interaction.is_editing());
+        assert!(interaction.edit_buffer.is_empty());
     }
 }

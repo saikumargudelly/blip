@@ -16,7 +16,7 @@ use objc2_app_kit::{
     NSApplication, NSAutoresizingMaskOptions, NSButton, NSColor, NSEvent, NSEventModifierFlags,
     NSFocusRingType, NSFont, NSImage, NSImageView, NSPopUpButton, NSScrollView, NSStackView,
     NSSwitch, NSTableCellView, NSTableColumn, NSTableView, NSTableViewColumnAutoresizingStyle,
-    NSTableViewSelectionHighlightStyle, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTableViewSelectionHighlightStyle, NSTextAlignment, NSTextField, NSTextView, NSTrackingArea,
     NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{
@@ -35,13 +35,16 @@ use crate::macos_settings::{
     SettingsRefs,
 };
 use crate::paste::{clear_os_clipboard, ClipboardWriter};
-use crate::picker::{reclaim_idle_memory, PickerState, HISTORY_REVISION};
+use crate::picker::{
+    bump_history_revision, reclaim_idle_memory, CycleReleaseOutcome, PickerState,
+    PopupInteractionState, HISTORY_REVISION,
+};
 use crate::platform::macos::{
     apply_diagonal_glass_rim, remove_diagonal_glass_rim, MacOsPlatformWindow,
 };
 use crate::platform::PlatformWindow;
 use crate::sync::{parse_slash_command, SlashCommand, SyncHandle};
-use crate::watcher::SuppressionRegistry;
+use crate::watcher::{SuppressionRegistry, WatcherGuard};
 
 const DEFAULT_PANEL_WIDTH: f64 = 340.0;
 const DEFAULT_PANEL_HEIGHT: f64 = 520.0;
@@ -115,6 +118,22 @@ impl MacOsWakeHub {
             }
         }
     }
+
+    pub fn wake_cycle(&self) {
+        let ptr = self.controller_ptr.load(Ordering::Acquire);
+        if ptr != 0 {
+            extern "C" fn on_main(ctx: *mut c_void) {
+                if ctx.is_null() {
+                    return;
+                }
+                let ctrl = unsafe { &*(ctx as *const BlipAppKitController) };
+                ctrl.process_pending_cycle_taps();
+            }
+            unsafe {
+                dispatch_async_f(&raw const _dispatch_main_q, ptr as *mut c_void, on_main);
+            }
+        }
+    }
 }
 
 pub struct MacOsWakeSink {
@@ -130,6 +149,10 @@ impl MacOsWakeSink {
 impl UiCommandSink for MacOsWakeSink {
     fn set_panel_visible(&self, _visible: bool) {
         self.hub.wake_visibility();
+    }
+
+    fn trigger_cycle_hotkey(&self) {
+        self.hub.wake_cycle();
     }
 }
 
@@ -151,6 +174,7 @@ struct MacOsUiState {
     store: ClipboardStore,
     config: AppConfig,
     picker: PickerState,
+    interaction: PopupInteractionState,
     last_loaded_revision: u64,
     pinned_hashes: HashSet<String>,
     glass_theme: String,
@@ -163,6 +187,7 @@ struct MacOsUiState {
     visibility: Arc<VisibilityState>,
     platform: Arc<MacOsPlatformWindow>,
     sync_handle: Option<SyncHandle>,
+    watcher: Option<Arc<WatcherGuard>>,
     auto_launch_setter: Option<AutoLaunchSetter>,
     hotkey_rebinder: Option<Box<dyn HotkeyRebinder>>,
     recording_shortcut: bool,
@@ -182,6 +207,8 @@ struct MacOsUiState {
     gear_btn_ptr: usize,
     table_view_ptr: usize,
     scroll_view_ptr: usize,
+    edit_scroll_ptr: usize,
+    edit_text_view_ptr: usize,
     status_label_ptr: usize,
     empty_label_ptr: usize,
     header_sep_ptr: usize,
@@ -371,6 +398,49 @@ impl MacOsUiState {
             }
         }
         self.rebuild_peers_list(mtm);
+        self.rebuild_excluded_apps_list(mtm);
+    }
+
+    fn rebuild_excluded_apps_list(&mut self, mtm: MainThreadMarker) {
+        if self.settings.excluded_apps_stack_ptr == 0 || self.controller_ptr == 0 {
+            return;
+        }
+        let stack = unsafe { &*(self.settings.excluded_apps_stack_ptr as *const NSStackView) };
+        let arranged = unsafe { stack.arrangedSubviews() };
+        let count = arranged.len();
+        // Keep index 0 (header) and index 1 (input row); remove dynamic rows from index 2 onward.
+        for i in (2..count).rev() {
+            let view = unsafe { arranged.objectAtIndex(i) };
+            unsafe {
+                stack.removeArrangedSubview(&view);
+                view.removeFromSuperview();
+            }
+        }
+
+        let sec_col = unsafe { NSColor::secondaryLabelColor() };
+        let lbl_col = unsafe { NSColor::labelColor() };
+        let ctrl = unsafe { &*(self.controller_ptr as *const BlipAppKitController) };
+
+        if self.config.excluded_apps.is_empty() {
+            let empty_lbl = make_label_ctrl(mtm, "No excluded apps", 11.5, &sec_col);
+            unsafe { stack.addArrangedSubview(&empty_lbl) };
+            return;
+        }
+
+        for (idx, app_name) in self.config.excluded_apps.iter().enumerate() {
+            let row = make_hstack(mtm, 8.0);
+            let lbl = make_label_ctrl(mtm, app_name, 12.0, &lbl_col);
+            let rm_btn = make_push_button(mtm, "Remove", ctrl, sel!(removeExcludedAppClicked:));
+            unsafe {
+                rm_btn.setTag(idx as isize);
+                row.addArrangedSubview(&lbl);
+                row.addArrangedSubview(&rm_btn);
+                stack.addArrangedSubview(&row);
+                row.widthAnchor()
+                    .constraintEqualToAnchor(&stack.widthAnchor())
+                    .setActive(true);
+            }
+        }
     }
 
     fn rebuild_peers_list(&mut self, mtm: MainThreadMarker) {
@@ -435,11 +505,13 @@ impl MacOsUiState {
     }
 
     fn sync_view_mode_visibility_ui(state: &Rc<RefCell<MacOsUiState>>, mtm: MainThreadMarker) {
-        let (in_prefs, empty, ptrs) = {
+        let (in_prefs, is_editing, empty, edit_scroll_ptr, ptrs) = {
             let st = state.borrow();
             (
                 st.show_preferences,
+                st.interaction.is_editing(),
                 st.picker.filtered_len() == 0,
+                st.edit_scroll_ptr,
                 [
                     (st.brand_icon_ptr, true),
                     (st.brand_label_ptr, true),
@@ -478,12 +550,17 @@ impl MacOsUiState {
         set_hidden(ptrs[8].0, !in_prefs);
         set_hidden(ptrs[9].0, !in_prefs);
         set_hidden(ptrs[10].0, !in_prefs);
-        set_hidden(ptrs[11].0, in_prefs || empty);
-        set_hidden(ptrs[12].0, in_prefs || !empty);
+        set_hidden(ptrs[11].0, in_prefs || is_editing || empty);
+        set_hidden(ptrs[12].0, in_prefs || is_editing || !empty);
+        set_hidden(edit_scroll_ptr, in_prefs || !is_editing);
         set_hidden(ptrs[13].0, in_prefs);
         set_hidden(ptrs[14].0, in_prefs);
-        set_hidden(ptrs[15].0, in_prefs);
+        set_hidden(ptrs[15].0, in_prefs || is_editing);
         set_hidden(ptrs[16].0, !in_prefs);
+        if is_editing && ptrs[14].0 != 0 {
+            let lbl = unsafe { &*(ptrs[14].0 as *const NSTextField) };
+            unsafe { lbl.setStringValue(ns_string!("⌘↵ Paste · Esc Cancel")) };
+        }
         if in_prefs {
             state.borrow_mut().sync_prefs_controls(mtm);
         }
@@ -1100,11 +1177,12 @@ declare_class!(
             if in_prefs {
                 if command_selector == sel!(insertNewline:) {
                     let ctrl_ptr = control as *const NSObject as usize;
-                    let (is_dev, is_join) = {
+                    let (is_dev, is_join, is_excluded) = {
                         let st = self.ivars().state.borrow();
                         (
                             ctrl_ptr == st.settings.device_name_field_ptr,
                             ctrl_ptr == st.settings.join_code_field_ptr,
+                            ctrl_ptr == st.settings.excluded_app_field_ptr,
                         )
                     };
                     if is_dev {
@@ -1113,6 +1191,10 @@ declare_class!(
                     }
                     if is_join {
                         self.join_peer_from_input();
+                        return Bool::YES;
+                    }
+                    if is_excluded {
+                        self.add_excluded_app_from_input();
                         return Bool::YES;
                     }
                 }
@@ -1126,8 +1208,31 @@ declare_class!(
                 self.move_selection(1);
                 return Bool::YES;
             }
+            if command_selector == sel!(moveUpAndModifySelection:) {
+                self.move_and_toggle_queue(-1);
+                return Bool::YES;
+            }
+            if command_selector == sel!(moveDownAndModifySelection:) {
+                self.move_and_toggle_queue(1);
+                return Bool::YES;
+            }
             if command_selector == sel!(insertNewline:) {
                 self.activate_selected();
+                return Bool::YES;
+            }
+            Bool::NO
+        }
+
+        #[method(textView:doCommandBySelector:)]
+        fn text_view_do_command(
+            &self,
+            _text_view: &NSObject,
+            command_selector: Sel,
+        ) -> Bool {
+            if command_selector == sel!(cancelOperation:)
+                && self.ivars().state.borrow().interaction.is_editing()
+            {
+                self.cancel_inline_edit();
                 return Bool::YES;
             }
             Bool::NO
@@ -1234,7 +1339,9 @@ declare_class!(
                 st.pending_purge_timer = None;
                 if !st.panel_visible && !st.show_preferences {
                     st.thumb_cache.clear();
+                    st.thumb_cache.shrink_to_fit();
                     st.picker.clear_for_idle();
+                    st.store.shrink_memory();
                     (true, st.table_view_ptr)
                 } else {
                     (false, 0)
@@ -1438,6 +1545,28 @@ declare_class!(
             }
         }
 
+        #[method(addExcludedAppClicked:)]
+        fn add_excluded_app_clicked(&self, _sender: Option<&AnyObject>) {
+            self.add_excluded_app_from_input();
+        }
+
+        #[method(removeExcludedAppClicked:)]
+        fn remove_excluded_app_clicked(&self, sender: Option<&AnyObject>) {
+            let Some(obj) = sender else { return };
+            let btn = unsafe { &*(obj as *const AnyObject as *const NSButton) };
+            let idx = unsafe { btn.tag() } as usize;
+            let mtm = MainThreadMarker::from(self);
+            let mut st = self.ivars().state.borrow_mut();
+            if idx < st.config.excluded_apps.len() {
+                st.config.excluded_apps.remove(idx);
+                let _ = st.store.save_excluded_apps(&st.config.excluded_apps);
+                if let Some(ref watcher) = st.watcher {
+                    watcher.set_excluded_apps(st.config.excluded_apps.clone());
+                }
+                st.rebuild_excluded_apps_list(mtm);
+            }
+        }
+
         #[method(openAccessibilityClicked:)]
         fn open_accessibility_clicked(&self, _sender: Option<&AnyObject>) {
             let _ = std::process::Command::new("open")
@@ -1525,6 +1654,16 @@ declare_class!(
             }
         }
 
+        #[method(blipHandleFlagsChanged:)]
+        fn blip_handle_flags_changed(&self, event: &NSEvent) {
+            let flags = unsafe { event.modifierFlags() };
+            let cmd_held = flags.contains(NSEventModifierFlags::NSEventModifierFlagCommand);
+            let shift_held = flags.contains(NSEventModifierFlags::NSEventModifierFlagShift);
+            if !(cmd_held && shift_held) {
+                self.handle_cycle_modifiers_released();
+            }
+        }
+
         #[method(blipHandleKeyEquivalent:)]
         fn blip_handle_key_equivalent(&self, event: &NSEvent) -> Bool {
             let flags = unsafe { event.modifierFlags() };
@@ -1544,6 +1683,27 @@ declare_class!(
             }
 
             if self.ivars().state.borrow().show_preferences {
+                return Bool::NO;
+            }
+
+            if has_cmd
+                && key_code == 14
+                && !self.ivars().state.borrow().interaction.is_editing()
+                && !self.ivars().state.borrow().interaction.is_cycling()
+            {
+                self.start_inline_edit();
+                return Bool::YES;
+            }
+
+            if has_cmd
+                && (key_code == 36 || key_code == 76)
+                && self.ivars().state.borrow().interaction.is_editing()
+            {
+                self.commit_inline_edit_and_paste();
+                return Bool::YES;
+            }
+
+            if self.ivars().state.borrow().interaction.is_editing() {
                 return Bool::NO;
             }
 
@@ -1638,6 +1798,7 @@ impl BlipAppKitController {
             let mut st = self.ivars().state.borrow_mut();
             let MacOsUiState {
                 ref picker,
+                ref interaction,
                 ref store,
                 ref pinned_hashes,
                 ref mut thumb_cache,
@@ -1650,6 +1811,7 @@ impl BlipAppKitController {
             let is_expanded = hover_accordion && hovered_row == Some(row_idx);
             let is_selected = picker.selected_index() == row_idx;
             let (_, entry) = picker.filtered_entries().nth(row_idx)?;
+            let queue_pos = interaction.queue_position(entry.id);
             let is_image = entry.is_image;
             let is_pinned = pinned_hashes.contains(&entry.content_hash);
             let thumb_img = if is_image {
@@ -1755,7 +1917,19 @@ impl BlipAppKitController {
 
             let mut right_x = width - 8.0;
             let hint_lbl = unsafe { &*(cell.ivars().hint_ptr.get() as *const NSTextField) };
-            if row_idx < 9 {
+            if let Some(pos) = queue_pos {
+                let hint_w = 28.0;
+                right_x -= hint_w;
+                unsafe {
+                    hint_lbl.setStringValue(&NSString::from_str(&format!("#{}", pos + 1)));
+                    hint_lbl.setFrame(NSRect::new(
+                        NSPoint::new(right_x, top_y + 6.0),
+                        NSSize::new(hint_w, 16.0),
+                    ));
+                }
+                hint_lbl.setHidden(false);
+                right_x -= 4.0;
+            } else if row_idx < 9 {
                 let hint_w = 28.0;
                 right_x -= hint_w;
                 unsafe {
@@ -2176,8 +2350,71 @@ impl BlipAppKitController {
                     let _ = panel.makeFirstResponder(Some(sf));
                 }
             }
+            self.process_pending_cycle_taps();
         } else if !should_show && already_visible {
             self.hide_panel(true);
+        }
+    }
+
+    fn process_pending_cycle_taps(&self) {
+        let taps = self.ivars().state.borrow().visibility.take_cycle_taps();
+        if taps == 0 {
+            return;
+        }
+        let (tv_ptr, idx) = {
+            let mut st = self.ivars().state.borrow_mut();
+            let count = st.picker.filtered_len();
+            let mut remaining = taps;
+            if !st.interaction.is_cycling() {
+                st.interaction.start_cycling();
+                remaining = remaining.saturating_sub(1);
+            }
+            let mut idx = match st.interaction.mode {
+                crate::picker::PopupMode::Cycling { index, .. } => index,
+                crate::picker::PopupMode::Normal => 0,
+            };
+            for _ in 0..remaining {
+                idx = st.interaction.step_cycle(count);
+            }
+            st.picker.set_selected_index(idx);
+            (
+                if count > 0 { st.table_view_ptr } else { 0 },
+                st.picker.selected_index().min(count.saturating_sub(1)),
+            )
+        };
+        if tv_ptr != 0 {
+            let tv = unsafe { &*(tv_ptr as *const NSTableView) };
+            unsafe {
+                tv.reloadData();
+                let index_set = NSIndexSet::indexSetWithIndex(idx);
+                tv.selectRowIndexes_byExtendingSelection(&index_set, false);
+                tv.scrollRowToVisible(idx as isize);
+            }
+        }
+        let flags: NSEventModifierFlags = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+        let cmd_held = flags.contains(NSEventModifierFlags::NSEventModifierFlagCommand);
+        let shift_held = flags.contains(NSEventModifierFlags::NSEventModifierFlagShift);
+        if !(cmd_held && shift_held) {
+            self.handle_cycle_modifiers_released();
+        }
+    }
+
+    fn handle_cycle_modifiers_released(&self) {
+        let outcome = self
+            .ivars()
+            .state
+            .borrow_mut()
+            .interaction
+            .on_cycle_modifiers_released();
+        match outcome {
+            CycleReleaseOutcome::Noop | CycleReleaseOutcome::StayOpenNormal => {}
+            CycleReleaseOutcome::PasteIndex(idx) => {
+                {
+                    let mut st = self.ivars().state.borrow_mut();
+                    st.picker.set_selected_index(idx);
+                }
+                self.activate_selected();
+            }
         }
     }
 
@@ -2198,7 +2435,13 @@ impl BlipAppKitController {
     }
 
     fn hide_panel(&self, restore_focus: bool) {
-        let (platform, tv_ptr, had_prefs) = {
+        objc2::rc::autoreleasepool(|_| {
+            self.hide_panel_inner(restore_focus);
+        });
+    }
+
+    fn hide_panel_inner(&self, restore_focus: bool) {
+        let (platform, tv_ptr, edit_tv_ptr, edit_scroll_ptr, had_prefs, had_edit) = {
             let mut st = self.ivars().state.borrow_mut();
             let os_visible = st.platform.panel().is_some_and(|p| p.isVisible());
             if !st.panel_visible && !os_visible {
@@ -2212,14 +2455,34 @@ impl BlipAppKitController {
                 }
             }
             let had_prefs = st.show_preferences || st.settings.prefs_scroll_ptr != 0;
+            let had_edit = st.interaction.is_editing();
             st.show_preferences = false;
             st.settings.teardown();
             st.panel_visible = false;
             st.hovered_row = None;
+            st.thumb_cache.clear();
+            st.thumb_cache.shrink_to_fit();
+            st.interaction.reset();
+            st.store.shrink_memory();
             st.visibility.dismiss();
-            (Arc::clone(&st.platform), st.table_view_ptr, had_prefs)
+            (
+                Arc::clone(&st.platform),
+                st.table_view_ptr,
+                st.edit_text_view_ptr,
+                st.edit_scroll_ptr,
+                had_prefs,
+                had_edit,
+            )
         };
-        if had_prefs {
+        if edit_tv_ptr != 0 {
+            let etv = unsafe { &*(edit_tv_ptr as *const NSTextView) };
+            unsafe { etv.setString(ns_string!("")) };
+        }
+        if edit_scroll_ptr != 0 {
+            let es = unsafe { &*(edit_scroll_ptr as *const NSView) };
+            es.setHidden(true);
+        }
+        if had_prefs || had_edit {
             if let Some(mtm) = MainThreadMarker::new() {
                 MacOsUiState::sync_view_mode_visibility_ui(&self.ivars().state, mtm);
             }
@@ -2248,6 +2511,33 @@ impl BlipAppKitController {
         platform.reclamp_to_screen(w as f32, h as f32);
     }
 
+    fn move_and_toggle_queue(&self, delta: isize) {
+        let (tv_ptr, idx) = {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.interaction.is_cycling() {
+                return;
+            }
+            st.picker.move_selection(delta);
+            if let Some(entry_id) = st.picker.selected_entry().map(|e| e.id) {
+                st.interaction.toggle_queue_id(entry_id);
+            }
+            let count = st.picker.filtered_len();
+            (
+                if count > 0 { st.table_view_ptr } else { 0 },
+                st.picker.selected_index().min(count.saturating_sub(1)),
+            )
+        };
+        if tv_ptr != 0 {
+            let tv = unsafe { &*(tv_ptr as *const NSTableView) };
+            unsafe {
+                tv.reloadData();
+                let index_set = NSIndexSet::indexSetWithIndex(idx);
+                tv.selectRowIndexes_byExtendingSelection(&index_set, false);
+                tv.scrollRowToVisible(idx as isize);
+            }
+        }
+    }
+
     fn move_selection(&self, delta: isize) {
         let (tv_ptr, idx) = {
             let mut st = self.ivars().state.borrow_mut();
@@ -2261,10 +2551,17 @@ impl BlipAppKitController {
         if tv_ptr != 0 {
             let tv = unsafe { &*(tv_ptr as *const NSTableView) };
             unsafe {
+                tv.reloadData();
                 let index_set = NSIndexSet::indexSetWithIndex(idx);
                 tv.selectRowIndexes_byExtendingSelection(&index_set, false);
                 tv.scrollRowToVisible(idx as isize);
             }
+        }
+        let flags: NSEventModifierFlags = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+        let cmd_held = flags.contains(NSEventModifierFlags::NSEventModifierFlagCommand);
+        let shift_held = flags.contains(NSEventModifierFlags::NSEventModifierFlagShift);
+        if !(cmd_held && shift_held) {
+            self.handle_cycle_modifiers_released();
         }
     }
 
@@ -2353,6 +2650,32 @@ impl BlipAppKitController {
         }
     }
 
+    fn add_excluded_app_from_input(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let mut st = self.ivars().state.borrow_mut();
+        if st.settings.excluded_app_field_ptr == 0 {
+            return;
+        }
+        let tf = unsafe { &*(st.settings.excluded_app_field_ptr as *const NSTextField) };
+        let raw = unsafe { tf.stringValue() }.to_string();
+        let candidate = raw.trim().to_owned();
+        if !candidate.is_empty()
+            && !st
+                .config
+                .excluded_apps
+                .iter()
+                .any(|app| app.eq_ignore_ascii_case(&candidate))
+        {
+            st.config.excluded_apps.push(candidate);
+            let _ = st.store.save_excluded_apps(&st.config.excluded_apps);
+            if let Some(ref watcher) = st.watcher {
+                watcher.set_excluded_apps(st.config.excluded_apps.clone());
+            }
+            st.rebuild_excluded_apps_list(mtm);
+        }
+        unsafe { tf.setStringValue(&NSString::from_str("")) };
+    }
+
     fn join_peer_from_input(&self) {
         let st = self.ivars().state.borrow();
         if st.settings.join_code_field_ptr == 0 {
@@ -2401,6 +2724,154 @@ impl BlipAppKitController {
         }
     }
 
+    fn start_inline_edit(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let (platform, edit_tv_ptr, initial_text) = {
+            let mut st = self.ivars().state.borrow_mut();
+            let Some(entry) = st.picker.selected_entry().cloned() else {
+                return;
+            };
+            if !st.interaction.try_start_edit_entry(&entry) {
+                return;
+            }
+            (
+                Arc::clone(&st.platform),
+                st.edit_text_view_ptr,
+                st.interaction.edit_buffer.clone(),
+            )
+        };
+        if edit_tv_ptr != 0 {
+            let etv = unsafe { &*(edit_tv_ptr as *const NSTextView) };
+            unsafe { etv.setString(&NSString::from_str(&initial_text)) };
+            MacOsUiState::sync_view_mode_visibility_ui(&self.ivars().state, mtm);
+            if let Some(panel) = platform.panel() {
+                let _ = panel.makeFirstResponder(Some(etv));
+            }
+        }
+    }
+
+    fn cancel_inline_edit(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let (platform, edit_tv_ptr, search_ptr) = {
+            let mut st = self.ivars().state.borrow_mut();
+            st.interaction.cancel_edit();
+            (
+                Arc::clone(&st.platform),
+                st.edit_text_view_ptr,
+                st.search_field_ptr,
+            )
+        };
+        if edit_tv_ptr != 0 {
+            let etv = unsafe { &*(edit_tv_ptr as *const NSTextView) };
+            unsafe { etv.setString(ns_string!("")) };
+        }
+        MacOsUiState::sync_view_mode_visibility_ui(&self.ivars().state, mtm);
+        MacOsUiState::reload_table_ui(&self.ivars().state);
+        if search_ptr != 0 {
+            let sf = unsafe { &*(search_ptr as *const NSTextField) };
+            if let Some(panel) = platform.panel() {
+                let _ = panel.makeFirstResponder(Some(sf));
+            }
+        }
+    }
+
+    fn commit_inline_edit_and_paste(&self) {
+        let action = {
+            let mut st = self.ivars().state.borrow_mut();
+            let edit_tv_ptr = st.edit_text_view_ptr;
+            let edited = if edit_tv_ptr != 0 {
+                let etv = unsafe { &*(edit_tv_ptr as *const NSTextView) };
+                let s = unsafe { etv.string() }.to_string();
+                unsafe { etv.setString(ns_string!("")) };
+                s
+            } else {
+                st.interaction.edit_buffer.clone()
+            };
+            st.interaction.cancel_edit();
+            st.panel_visible = false;
+            st.hovered_row = None;
+            st.visibility.dismiss();
+            if edited.is_empty() {
+                let platform = Arc::clone(&st.platform);
+                drop(st);
+                let _ = platform.hide_and_restore_focus(true);
+                if let Some(mtm) = MainThreadMarker::new() {
+                    MacOsUiState::sync_view_mode_visibility_ui(&self.ivars().state, mtm);
+                }
+                return;
+            }
+            if st
+                .store
+                .insert_entry(&edited, now_epoch_ms(), EntryOrigin::Local)
+                .is_ok()
+            {
+                bump_history_revision();
+            }
+            (
+                edited,
+                st.config.paste_automatically,
+                Arc::clone(&st.platform),
+                Arc::clone(&st.suppression),
+                Arc::clone(&st.paste_in_flight),
+                st.table_view_ptr,
+            )
+        };
+        if let Some(mtm) = MainThreadMarker::new() {
+            MacOsUiState::sync_view_mode_visibility_ui(&self.ivars().state, mtm);
+        }
+        let (payload, paste_auto, platform, suppression, paste_in_flight, tv_ptr) = action;
+        self.dispatch_text_paste(
+            payload,
+            paste_auto,
+            platform,
+            suppression,
+            paste_in_flight,
+            tv_ptr,
+        );
+    }
+
+    fn dispatch_text_paste(
+        &self,
+        payload: String,
+        paste_auto: bool,
+        platform: Arc<MacOsPlatformWindow>,
+        suppression: Arc<SuppressionRegistry>,
+        paste_in_flight: Arc<AtomicBool>,
+        tv_ptr: usize,
+    ) {
+        suppression.suppress_text(&payload);
+        let _ = ArboardClipboardWriter.write_text(&payload);
+        let restored = platform.hide_and_restore_focus(true);
+        if tv_ptr != 0 {
+            let tv = unsafe { &*(tv_ptr as *const NSTableView) };
+            unsafe { tv.reloadData() };
+        }
+        if paste_auto && restored && !paste_in_flight.swap(true, Ordering::AcqRel) {
+            struct NoopWriter;
+            impl ClipboardWriter for NoopWriter {
+                fn write_text(&self, _text: &str) -> Result<(), String> {
+                    Ok(())
+                }
+            }
+            std::thread::spawn(move || {
+                let _ = crate::paste::run_stages_3_to_5(
+                    "",
+                    &NoopWriter,
+                    &crate::paste::OsModifierInspector,
+                    &crate::paste::EnigoKeyInjector,
+                    std::time::Duration::from_millis(200),
+                    std::time::Duration::from_millis(10),
+                );
+                paste_in_flight.store(false, Ordering::Release);
+            });
+        }
+        self.schedule_deferred_purge();
+    }
+
     fn activate_selected(&self) {
         let mut open_prefs = false;
         let action = {
@@ -2434,6 +2905,34 @@ impl BlipAppKitController {
                 }
                 st.picker.refilter("");
                 None
+            } else if !st.interaction.selected_queue.is_empty() {
+                let joined = st
+                    .picker
+                    .build_multi_paste_payload(&st.interaction.selected_queue);
+                st.interaction.reset();
+                st.panel_visible = false;
+                st.hovered_row = None;
+                st.visibility.dismiss();
+                let Some(payload) = joined else {
+                    let platform = Arc::clone(&st.platform);
+                    let tv_ptr = st.table_view_ptr;
+                    drop(st);
+                    let _ = platform.hide_and_restore_focus(true);
+                    if tv_ptr != 0 {
+                        let tv = unsafe { &*(tv_ptr as *const NSTableView) };
+                        unsafe { tv.reloadData() };
+                    }
+                    return;
+                };
+                Some((
+                    payload,
+                    None,
+                    st.config.paste_automatically,
+                    Arc::clone(&st.platform),
+                    Arc::clone(&st.suppression),
+                    Arc::clone(&st.paste_in_flight),
+                    st.table_view_ptr,
+                ))
             } else {
                 let Some((entry_id, is_image, payload)) = st
                     .picker
@@ -2450,6 +2949,7 @@ impl BlipAppKitController {
                 if is_image && image_bytes.is_none() {
                     return;
                 }
+                st.interaction.reset();
                 st.panel_visible = false;
                 st.hovered_row = None;
                 st.visibility.dismiss();
@@ -2520,35 +3020,14 @@ impl BlipAppKitController {
             self.schedule_deferred_purge();
             return;
         }
-        // Always write selected text to the OS clipboard and hide the panel even if
-        // focus-restore returns false or paste injection is skipped, so Cmd+V works.
-        suppression.suppress_text(&payload);
-        let _ = ArboardClipboardWriter.write_text(&payload);
-        let restored = platform.hide_and_restore_focus(true);
-        if tv_ptr != 0 {
-            let tv = unsafe { &*(tv_ptr as *const NSTableView) };
-            unsafe { tv.reloadData() };
-        }
-        if paste_auto && restored && !paste_in_flight.swap(true, Ordering::AcqRel) {
-            struct NoopWriter;
-            impl ClipboardWriter for NoopWriter {
-                fn write_text(&self, _text: &str) -> Result<(), String> {
-                    Ok(())
-                }
-            }
-            std::thread::spawn(move || {
-                let _ = crate::paste::run_stages_3_to_5(
-                    "",
-                    &NoopWriter,
-                    &crate::paste::OsModifierInspector,
-                    &crate::paste::EnigoKeyInjector,
-                    std::time::Duration::from_millis(200),
-                    std::time::Duration::from_millis(10),
-                );
-                paste_in_flight.store(false, Ordering::Release);
-            });
-        }
-        self.schedule_deferred_purge();
+        self.dispatch_text_paste(
+            payload,
+            paste_auto,
+            platform,
+            suppression,
+            paste_in_flight,
+            tv_ptr,
+        );
     }
 
     fn open_pairing_pin(&self) {
@@ -2692,6 +3171,7 @@ pub struct NativeUiParams<'a> {
     pub platform: Arc<MacOsPlatformWindow>,
     pub wake_hub: &'a MacOsWakeHub,
     pub sync_handle: Option<SyncHandle>,
+    pub watcher: Option<Arc<WatcherGuard>>,
     pub auto_launch_setter: Option<AutoLaunchSetter>,
     pub hotkey_rebinder: Option<Box<dyn HotkeyRebinder>>,
 }
@@ -2905,6 +3385,7 @@ pub fn build_native_appkit_ui(
         platform,
         wake_hub,
         sync_handle,
+        watcher,
         auto_launch_setter,
         hotkey_rebinder,
     } = params;
@@ -2965,6 +3446,7 @@ pub fn build_native_appkit_ui(
         store,
         config,
         picker,
+        interaction: PopupInteractionState::default(),
         last_loaded_revision: HISTORY_REVISION.load(Ordering::Acquire),
         pinned_hashes,
         glass_theme,
@@ -2977,6 +3459,7 @@ pub fn build_native_appkit_ui(
         visibility,
         platform: Arc::clone(&platform),
         sync_handle,
+        watcher,
         auto_launch_setter,
         hotkey_rebinder,
         recording_shortcut: false,
@@ -2995,6 +3478,8 @@ pub fn build_native_appkit_ui(
         gear_btn_ptr: 0,
         table_view_ptr: 0,
         scroll_view_ptr: 0,
+        edit_scroll_ptr: 0,
+        edit_text_view_ptr: 0,
         status_label_ptr: 0,
         empty_label_ptr: 0,
         header_sep_ptr: 0,
@@ -3257,6 +3742,37 @@ pub fn build_native_appkit_ui(
         content_view.addSubview(&scroll_view);
     }
 
+    let edit_scroll =
+        unsafe { NSScrollView::initWithFrame(mtm.alloc::<NSScrollView>(), scroll_frame) };
+    let edit_text_view = unsafe {
+        NSTextView::initWithFrame(
+            mtm.alloc::<NSTextView>(),
+            NSRect::new(NSPoint::new(0.0, 0.0), scroll_frame.size),
+        )
+    };
+    unsafe {
+        edit_scroll.setDrawsBackground(false);
+        edit_scroll.setHasVerticalScroller(true);
+        edit_scroll.setAutohidesScrollers(true);
+        edit_scroll.setAutoresizingMask(
+            NSAutoresizingMaskOptions::NSViewWidthSizable
+                | NSAutoresizingMaskOptions::NSViewHeightSizable,
+        );
+        edit_text_view.setEditable(true);
+        edit_text_view.setSelectable(true);
+        edit_text_view.setRichText(false);
+        edit_text_view.setAllowsUndo(true);
+        edit_text_view.setDrawsBackground(false);
+        edit_text_view.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        edit_text_view.setTextColor(Some(&NSColor::labelColor()));
+        edit_text_view.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
+        let del_obj: &AnyObject = &controller;
+        let _: () = msg_send![&edit_text_view, setDelegate: del_obj];
+        edit_scroll.setDocumentView(Some(&edit_text_view));
+        edit_scroll.setHidden(true);
+        content_view.addSubview(&edit_scroll);
+    }
+
     let empty_lbl = make_label(
         mtm,
         "Clipboard is empty",
@@ -3340,6 +3856,8 @@ pub fn build_native_appkit_ui(
         st.gear_btn_ptr = Retained::into_raw(gear_btn) as usize;
         st.table_view_ptr = Retained::into_raw(table_view) as usize;
         st.scroll_view_ptr = Retained::into_raw(scroll_view) as usize;
+        st.edit_scroll_ptr = Retained::into_raw(edit_scroll) as usize;
+        st.edit_text_view_ptr = Retained::into_raw(edit_text_view) as usize;
         st.status_label_ptr = Retained::into_raw(status_label) as usize;
         st.empty_label_ptr = Retained::into_raw(empty_lbl) as usize;
         st.header_sep_ptr = Retained::into_raw(top_sep) as usize;
