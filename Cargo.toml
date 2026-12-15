@@ -79,6 +79,7 @@ objc2-app-kit = { version = "0.2", features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+rusqlite = { version = "0.31", features = ["bundled-sqlcipher-vendored-openssl"] }
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.29"
 egui_extras = { version = "0.29", features = ["svg"] }
