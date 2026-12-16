@@ -631,7 +631,7 @@ impl MacOsUiState {
 struct RowViewIvars {
     row_index: Cell<usize>,
     controller_ptr: Cell<usize>,
-    tracking_ptr: Cell<usize>,
+    tracking_bounds: Cell<Option<NSRect>>,
     actions_ptr: Cell<usize>,
     thumb_ptr: Cell<usize>,
     swatch_ptr: Cell<usize>,
@@ -722,14 +722,20 @@ declare_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            let prev = self.ivars().tracking_ptr.get();
-            if prev != 0 {
-                let old_area = unsafe { &*(prev as *const NSTrackingArea) };
-                unsafe { self.removeTrackingArea(old_area) };
-                let _ = unsafe { Retained::from_raw(prev as *mut NSTrackingArea) };
-                self.ivars().tracking_ptr.set(0);
-            }
             let bounds = self.bounds();
+            if let Some(prev) = self.ivars().tracking_bounds.get() {
+                if (bounds.origin.x - prev.origin.x).abs() < 0.1
+                    && (bounds.origin.y - prev.origin.y).abs() < 0.1
+                    && (bounds.size.width - prev.size.width).abs() < 0.1
+                    && (bounds.size.height - prev.size.height).abs() < 0.1
+                {
+                    return;
+                }
+            }
+            let existing = unsafe { self.trackingAreas() };
+            for old in existing.iter() {
+                unsafe { self.removeTrackingArea(old) };
+            }
             let options = NSTrackingAreaOptions::NSTrackingMouseEnteredAndExited
                 | NSTrackingAreaOptions::NSTrackingActiveAlways
                 | NSTrackingAreaOptions::NSTrackingInVisibleRect;
@@ -744,9 +750,9 @@ declare_class!(
                 )
             };
             unsafe { self.addTrackingArea(&area) };
-            self.ivars()
-                .tracking_ptr
-                .set(Retained::into_raw(area) as usize);
+            // `NSView::addTrackingArea:` retains `area`; drop our `Retained` handle immediately.
+            drop(area);
+            self.ivars().tracking_bounds.set(Some(bounds));
         }
 
         #[method(mouseEntered:)]
@@ -791,7 +797,7 @@ impl BlipRowView {
         let this = mtm.alloc::<Self>().set_ivars(RowViewIvars {
             row_index: Cell::new(row),
             controller_ptr: Cell::new(controller_ptr),
-            tracking_ptr: Cell::new(0),
+            tracking_bounds: Cell::new(None),
             actions_ptr: Cell::new(0),
             thumb_ptr: Cell::new(0),
             swatch_ptr: Cell::new(0),
@@ -1354,7 +1360,7 @@ declare_class!(
                     st.thumb_cache.clear();
                     st.thumb_cache.shrink_to_fit();
                     st.picker.clear_for_idle();
-                    st.store.shrink_memory();
+                    st.store.checkpoint_wal_passive();
                     (true, st.table_view_ptr)
                 } else {
                     (false, 0)

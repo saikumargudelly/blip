@@ -185,6 +185,7 @@ impl ClipboardIngestor {
         let outcome = self
             .store
             .insert_entry(text, now_epoch_ms(), EntryOrigin::Local)?;
+        self.store.shrink_memory();
         if outcome == InsertOutcome::Inserted {
             if let Some(ref cb) = self.on_change {
                 cb(text);
@@ -224,6 +225,7 @@ impl ClipboardIngestor {
             height,
             now_epoch_ms(),
         )?;
+        self.store.shrink_memory();
         Ok(outcome == InsertOutcome::Inserted)
     }
 }
@@ -247,8 +249,9 @@ impl WatcherGuard {
         suppression: Arc<SuppressionRegistry>,
         on_change: Option<OnClipboardChange>,
     ) -> Result<Self, String> {
-        let store = ClipboardStore::open(&db_path)?;
+        let store = ClipboardStore::open_writer(&db_path)?;
         let config = store.load_app_config();
+        store.shrink_memory();
         let ignored_keywords = Arc::new(RwLock::new(config.ignored_keywords));
         let excluded_apps = Arc::new(RwLock::new(config.excluded_apps.into_iter().collect()));
         let ingestor = ClipboardIngestor::new(store, suppression, on_change)

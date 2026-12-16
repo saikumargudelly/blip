@@ -192,6 +192,21 @@ impl ClipboardStore {
         Self::open_with_key(path, &hex_key)
     }
 
+    /// Opens a write-focused connection (used by the background clipboard watcher)
+    /// with a 512 KB SQLite page cache and ~1 MB WAL autocheckpoint threshold.
+    pub fn open_writer(path: &Path) -> Result<Self, String> {
+        let store = Self::open(path)?;
+        store
+            .conn
+            .execute_batch(
+                "PRAGMA cache_size = -512;
+                 PRAGMA wal_autocheckpoint = 256;",
+            )
+            .map_err(|e| format!("failed to configure writer pragmas: {e}"))?;
+        store.shrink_memory();
+        Ok(store)
+    }
+
     pub fn open_with_key(path: &Path, hex_key: &str) -> Result<Self, String> {
         if !crate::storage::keystore::is_valid_hex_key(hex_key) {
             return Err("invalid SQLCipher database key format".to_owned());
@@ -856,6 +871,12 @@ impl ClipboardStore {
     /// Releases unused SQLite/SQLCipher page-cache memory back to the allocator.
     pub fn shrink_memory(&self) {
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
+    /// Runs a non-blocking passive WAL checkpoint and shrinks SQLite page-cache memory.
+    pub fn checkpoint_wal_passive(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        self.shrink_memory();
     }
 }
 
