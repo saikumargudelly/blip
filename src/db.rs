@@ -873,9 +873,14 @@ impl ClipboardStore {
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
-    /// Runs a non-blocking passive WAL checkpoint and shrinks SQLite page-cache memory.
+    /// Runs a non-blocking truncating WAL checkpoint and shrinks SQLite page-cache memory.
+    /// Temporarily sets `busy_timeout` to 0 so a transient lock never stalls the UI thread.
     pub fn checkpoint_wal_passive(&self) {
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        let _ = self.conn.busy_timeout(std::time::Duration::from_millis(0));
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = self
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(2000));
         self.shrink_memory();
     }
 }
