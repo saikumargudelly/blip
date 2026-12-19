@@ -1353,26 +1353,50 @@ declare_class!(
 
         #[method(deferredIdlePurge:)]
         fn deferred_idle_purge(&self, _timer: Option<&NSTimer>) {
-            let (should_reclaim, tv_ptr) = {
-                let mut st = self.ivars().state.borrow_mut();
-                st.pending_purge_timer = None;
-                if !st.panel_visible && !st.show_preferences {
-                    st.thumb_cache.clear();
-                    st.thumb_cache.shrink_to_fit();
-                    st.picker.clear_for_idle();
-                    st.store.checkpoint_wal_passive();
-                    (true, st.table_view_ptr)
-                } else {
-                    (false, 0)
+            let should_reclaim = autoreleasepool(|_| {
+                let (should_reclaim, tv_ptr) = {
+                    let mut st = self.ivars().state.borrow_mut();
+                    st.pending_purge_timer = None;
+                    if !st.panel_visible && !st.show_preferences {
+                        st.thumb_cache.clear();
+                        st.thumb_cache.shrink_to_fit();
+                        st.picker.clear_for_idle();
+                        st.store.checkpoint_wal_passive();
+                        (true, st.table_view_ptr)
+                    } else {
+                        (false, 0)
+                    }
+                };
+                if tv_ptr != 0 {
+                    let tv = unsafe { &*(tv_ptr as *const NSTableView) };
+                    unsafe { tv.reloadData() };
                 }
-            };
-            if tv_ptr != 0 {
-                let tv = unsafe { &*(tv_ptr as *const NSTableView) };
-                unsafe { tv.reloadData() };
-            }
+                should_reclaim
+            });
             if should_reclaim {
-                reclaim_idle_memory();
+                unsafe {
+                    let _ = NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                        0.2,
+                        self,
+                        sel!(reclaimIdleMemoryAfterDrain:),
+                        None,
+                        false,
+                    );
+                }
             }
+        }
+
+        #[method(reclaimIdleMemoryAfterDrain:)]
+        fn reclaim_idle_memory_after_drain(&self, _timer: Option<&NSTimer>) {
+            autoreleasepool(|_| {
+                let still_idle = {
+                    let st = self.ivars().state.borrow();
+                    !st.panel_visible && !st.show_preferences
+                };
+                if still_idle {
+                    reclaim_idle_memory();
+                }
+            });
         }
 
         #[method(clearHistoryClicked:)]
