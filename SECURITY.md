@@ -54,7 +54,15 @@ Contents:
 - `config`: User preferences and custom ignore keywords.
 
 ### macOS Signing & Gatekeeper
-Release `.app` / `.dmg` bundles are ad-hoc signed (`codesign --force --deep --sign -`). On first launch after downloading from GitHub Releases, macOS Gatekeeper may quarantine the bundle; remove the quarantine attribute with `xattr -cr /Applications/Blip.app`.
+Release `.app` bundles are signed in [`.github/workflows/release.yml`](.github/workflows/release.yml) with a dedicated self-signed **`"Blip Release"`** certificate imported into a temporary CI keychain (fail-closed, verified with `codesign --verify --deep --strict` and `Authority=` match; ad-hoc fallback is disallowed). On first launch after downloading from GitHub Releases, allow Blip via **System Settings → Privacy & Security → Open Anyway**, or remove the quarantine attribute with:
+```sh
+xattr -rd com.apple.quarantine /Applications/Blip.app
+```
+
+Required GitHub Actions secrets for macOS releases (`workflow_dispatch` uploads workflow artifacts only; only `v*` tags publish a GitHub Release):
+- `BLIP_SIGN_CERT_P12_BASE64` — base64-encoded `.p12` containing the `"Blip Release"` certificate and private key.
+- `BLIP_SIGN_CERT_PASSWORD` — password protecting that `.p12`.
+- `BLIP_SIGN_IDENTITY` — `"Blip Release"`.
 
 ---
 

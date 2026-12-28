@@ -34,12 +34,13 @@
 
 1. Download **`Blip-macos-aarch64.dmg`** (or `Blip-macos-aarch64.zip`) from the [Releases](https://github.com/saikumargudelly/blip/releases) page.
 2. Open the `.dmg` and drag **Blip.app** into **Applications**.
-3. Because Blip is an independent open-source build without a paid Apple Developer ID, macOS quarantines browser downloads on first launch. Clear the quarantine flag with:
+3. Because Blip is signed with a self-signed **`"Blip Release"`** certificate (without a paid Apple Developer account), macOS quarantines browser downloads on first launch. Allow it via **System Settings -> Privacy & Security -> Open Anyway**, or clear the quarantine flag with:
    ```bash
-   xattr -dr com.apple.quarantine /Applications/Blip.app
+   xattr -rd com.apple.quarantine /Applications/Blip.app
    ```
-   *(Alternatively: **System Settings -> Privacy & Security -> Open Anyway**).*
-4. On first launch, grant **Accessibility** permission when prompted so Blip can simulate `Cmd+V` paste shortcuts.
+4. On first launch, grant permission so Blip can simulate `Cmd+V` paste shortcuts:
+   - **macOS 27.3+:** **System Settings -> Privacy & Security -> System & App Protection Override**, click **`+`** to add `/Applications/Blip.app`, and choose **Override System Protections**.
+   - **macOS < 27.3:** **System Settings -> Privacy & Security -> Accessibility**.
 
 ### Windows (x64)
 

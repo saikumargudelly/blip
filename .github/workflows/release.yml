@@ -4,9 +4,14 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -16,62 +21,222 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Verify tag matches Cargo.toml and bundle version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          CARGO_VERSION="$(awk '/^\[package\]/{f=1;next} /^\[/{f=0} f && /^version = "/{gsub(/^version = "|"$/,""); print; exit}' Cargo.toml)"
+          BUNDLE_VERSION="$(awk '/^\[package\.metadata\.bundle\]/{f=1;next} /^\[/{f=0} f && /^version = "/{gsub(/^version = "|"$/,""); print; exit}' Cargo.toml)"
+          EXPECTED_TAG="v${CARGO_VERSION}"
+          if [[ -z "$CARGO_VERSION" || -z "$BUNDLE_VERSION" ]]; then
+            echo "Error: could not read version from Cargo.toml." >&2
+            exit 1
+          fi
+          if [[ "$CARGO_VERSION" != "$BUNDLE_VERSION" ]]; then
+            echo "Error: Cargo.toml version '$CARGO_VERSION' != bundle version '$BUNDLE_VERSION'." >&2
+            exit 1
+          fi
+          if [[ "$TAG_NAME" != "$EXPECTED_TAG" ]]; then
+            echo "Error: tag '$TAG_NAME' does not match Cargo.toml version '$EXPECTED_TAG'." >&2
+            exit 1
+          fi
+          echo "Verified tag $TAG_NAME matches Cargo.toml and bundle version $CARGO_VERSION."
+
+      - name: Validate macOS signing secrets
+        if: matrix.os == 'macos-15'
+        env:
+          BLIP_SIGN_CERT_P12_BASE64: ${{ secrets.BLIP_SIGN_CERT_P12_BASE64 }}
+          BLIP_SIGN_CERT_PASSWORD: ${{ secrets.BLIP_SIGN_CERT_PASSWORD }}
+          BLIP_SIGN_IDENTITY: ${{ secrets.BLIP_SIGN_IDENTITY }}
+        run: |
+          if [[ -z "$BLIP_SIGN_CERT_P12_BASE64" ]]; then
+            echo "Error: missing secret BLIP_SIGN_CERT_P12_BASE64." >&2
+            exit 1
+          fi
+          if [[ -z "$BLIP_SIGN_CERT_PASSWORD" ]]; then
+            echo "Error: missing secret BLIP_SIGN_CERT_PASSWORD." >&2
+            exit 1
+          fi
+          if [[ -z "$BLIP_SIGN_IDENTITY" || "$BLIP_SIGN_IDENTITY" == "-" ]]; then
+            echo "Error: missing or invalid secret BLIP_SIGN_IDENTITY." >&2
+            exit 1
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
 
-      - name: Build macOS .app bundle
-        if: matrix.os == 'macos-latest'
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Import signing certificate into temporary keychain
+        if: matrix.os == 'macos-15'
+        env:
+          BLIP_SIGN_CERT_P12_BASE64: ${{ secrets.BLIP_SIGN_CERT_P12_BASE64 }}
+          BLIP_SIGN_CERT_PASSWORD: ${{ secrets.BLIP_SIGN_CERT_PASSWORD }}
+          BLIP_SIGN_IDENTITY: ${{ secrets.BLIP_SIGN_IDENTITY }}
+        run: |
+          KC_PATH="$RUNNER_TEMP/blip-signing.keychain-db"
+          KC_PASS="$(uuidgen)"
+          P12_PATH="$RUNNER_TEMP/blip-release.p12"
+
+          echo "KC_PATH=$KC_PATH" >> "$GITHUB_ENV"
+          echo "P12_PATH=$P12_PATH" >> "$GITHUB_ENV"
+          echo "::add-mask::$KC_PASS"
+
+          printf '%s' "$BLIP_SIGN_CERT_P12_BASE64" | base64 --decode > "$P12_PATH"
+
+          security create-keychain -p "$KC_PASS" "$KC_PATH"
+          security set-keychain-settings -lut 21600 "$KC_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+
+          security import "$P12_PATH" -k "$KC_PATH" -P "$BLIP_SIGN_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC_PATH"
+
+          # Prepend temp keychain without requiring `find-identity -v` (self-signed certs are omitted by -v).
+          EXISTING_KEYCHAINS="$(security list-keychains -d user | sed 's/^[[:space:]]*"//;s/"$//')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KC_PATH" $EXISTING_KEYCHAINS
+
+          if ! security find-identity -p codesigning "$KC_PATH" | grep -Fq "\"$BLIP_SIGN_IDENTITY\""; then
+            echo "Error: imported keychain does not contain signing identity '$BLIP_SIGN_IDENTITY'." >&2
+            security find-identity -p codesigning "$KC_PATH" >&2 || true
+            exit 1
+          fi
+
+      - name: Build, sign, verify, and package macOS DMG/ZIP
+        if: matrix.os == 'macos-15'
+        env:
+          BLIP_SIGN_IDENTITY: ${{ secrets.BLIP_SIGN_IDENTITY }}
         run: |
           cargo install cargo-bundle --locked
-          cargo bundle --release --target aarch64-apple-darwin
+          cargo bundle --release --locked --target aarch64-apple-darwin
           APP_PATH="target/aarch64-apple-darwin/release/bundle/osx/Blip.app"
-          codesign --force --deep --sign - "$APP_PATH"
+
+          codesign --force --deep --sign "$BLIP_SIGN_IDENTITY" "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          SIGN_INFO="$(codesign -dvvv "$APP_PATH" 2>&1)"
+          if printf '%s\n' "$SIGN_INFO" | grep -Fxq "Signature=adhoc"; then
+            echo "Error: expected signed app ($BLIP_SIGN_IDENTITY), got ad-hoc signature." >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$SIGN_INFO" | grep -Fxq "Authority=$BLIP_SIGN_IDENTITY"; then
+            echo "Error: signed Authority does not match requested identity '$BLIP_SIGN_IDENTITY'." >&2
+            printf '%s\n' "$SIGN_INFO" | grep -E "^(Authority|Signature|TeamIdentifier)=" >&2 || true
+            exit 1
+          fi
+          codesign -d -r- "$APP_PATH" 2>&1
 
           /usr/bin/ditto -c -k --keepParent "$APP_PATH" "${{ github.workspace }}/Blip-macos-aarch64.zip"
 
           DMG_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$DMG_STAGE"' EXIT
           cp -R "$APP_PATH" "$DMG_STAGE/Blip.app"
           ln -s /Applications "$DMG_STAGE/Applications"
           hdiutil create -volname "Blip" -srcfolder "$DMG_STAGE" -ov -format UDZO "${{ github.workspace }}/Blip-macos-aarch64.dmg"
-          rm -rf "$DMG_STAGE"
 
           cd "${{ github.workspace }}"
           shasum -a 256 Blip-macos-aarch64.zip > Blip-macos-aarch64.zip.sha256
           shasum -a 256 Blip-macos-aarch64.dmg > Blip-macos-aarch64.dmg.sha256
+          shasum -a 256 -c Blip-macos-aarch64.zip.sha256 Blip-macos-aarch64.dmg.sha256
 
-      - name: Build Windows binary
+      - name: Clean up temporary keychain
+        if: matrix.os == 'macos-15' && always()
+        run: |
+          if [[ -n "${KC_PATH:-}" && -f "$KC_PATH" ]]; then
+            security delete-keychain "$KC_PATH" || true
+          fi
+          if [[ -n "${P12_PATH:-}" && -f "$P12_PATH" ]]; then
+            rm -f "$P12_PATH"
+          fi
+
+      - name: Build and checksum Windows binary
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          cargo build --release --target x86_64-pc-windows-msvc
+          cargo build --release --locked --target x86_64-pc-windows-msvc
           Copy-Item target/x86_64-pc-windows-msvc/release/blip.exe "${{ github.workspace }}/blip.exe"
           $hash = (Get-FileHash "${{ github.workspace }}/blip.exe" -Algorithm SHA256).Hash.ToLower()
           "$hash  blip.exe" | Set-Content -Encoding ascii "${{ github.workspace }}/blip.exe.sha256"
+          $check = (Get-FileHash "${{ github.workspace }}/blip.exe" -Algorithm SHA256).Hash.ToLower()
+          if ($check -ne $hash) { throw "Checksum mismatch for blip.exe" }
 
-      - name: Upload release artifacts
-        uses: softprops/action-gh-release@v2
+      - name: Upload macOS workflow artifacts
+        if: matrix.os == 'macos-15'
+        uses: actions/upload-artifact@v4
         with:
-          generate_release_notes: true
-          files: |
+          name: blip-macos-aarch64
+          if-no-files-found: error
+          path: |
             Blip-macos-aarch64.dmg
             Blip-macos-aarch64.dmg.sha256
             Blip-macos-aarch64.zip
             Blip-macos-aarch64.zip.sha256
+
+      - name: Upload Windows workflow artifacts
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blip-windows-x64
+          if-no-files-found: error
+          path: |
             blip.exe
             blip.exe.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ### Install
+            - **macOS (Apple Silicon):** Download `Blip-macos-aarch64.dmg` (or `Blip-macos-aarch64.zip`), drag **Blip.app** into **Applications**, and on first launch allow it via **System Settings → Privacy & Security → Open Anyway**, or run:
+              ```sh
+              xattr -rd com.apple.quarantine /Applications/Blip.app
+              ```
+            - **Windows (x64):** Download and run `blip.exe`.
+          files: |
+            dist/Blip-macos-aarch64.dmg
+            dist/Blip-macos-aarch64.dmg.sha256
+            dist/Blip-macos-aarch64.zip
+            dist/Blip-macos-aarch64.zip.sha256
+            dist/blip.exe
+            dist/blip.exe.sha256

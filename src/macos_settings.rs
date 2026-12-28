@@ -8,7 +8,9 @@ use objc2_app_kit::{
     NSLayoutAttribute, NSLayoutConstraint, NSLayoutConstraintOrientation, NSPopUpButton,
     NSScrollView, NSStackView, NSSwitch, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSArray, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+};
 
 use crate::macos_ui::BlipAppKitController;
 
@@ -669,11 +671,12 @@ pub fn build_settings_ui(
         access_right.addArrangedSubview(&access_status_lbl);
         access_right.addArrangedSubview(&access_open_btn);
     }
+    let (access_title, access_subtitle) = permission_row_copy(running_macos_is_27_3_or_later());
     add_setting_row(
         mtm,
         &stor_inner,
-        "Accessibility",
-        "For Cmd+V auto-paste",
+        access_title,
+        access_subtitle,
         &access_right,
         &lbl_col,
         &sec_col,
@@ -1072,5 +1075,50 @@ fn tint_tree(view: &NSView, tint: &NSColor) {
             }
             tint_tree(sub, tint);
         }
+    }
+}
+
+fn is_macos_27_3_or_later(major: isize, minor: isize, _patch: isize) -> bool {
+    (major, minor) >= (27, 3)
+}
+
+fn running_macos_is_27_3_or_later() -> bool {
+    let v = NSProcessInfo::processInfo().operatingSystemVersion();
+    is_macos_27_3_or_later(v.majorVersion, v.minorVersion, v.patchVersion)
+}
+
+fn permission_row_copy(is_27_3_plus: bool) -> (&'static str, &'static str) {
+    if is_27_3_plus {
+        (
+            "System & App Protection Override",
+            "Click + to add /Applications/Blip.app for Cmd+V auto-paste",
+        )
+    } else {
+        ("Accessibility", "For Cmd+V auto-paste")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_version_threshold_matches_27_3() {
+        assert!(!is_macos_27_3_or_later(15, 7, 0));
+        assert!(!is_macos_27_3_or_later(27, 2, 9));
+        assert!(is_macos_27_3_or_later(27, 3, 0));
+        assert!(is_macos_27_3_or_later(27, 3, 1));
+    }
+
+    #[test]
+    fn permission_row_copy_matches_running_macos_version() {
+        let (title_27, desc_27) = permission_row_copy(true);
+        assert_eq!(title_27, "System & App Protection Override");
+        assert!(desc_27.contains("Click +"));
+        assert!(desc_27.contains("/Applications/Blip.app"));
+
+        let (title_old, desc_old) = permission_row_copy(false);
+        assert_eq!(title_old, "Accessibility");
+        assert!(!desc_old.contains("System & App Protection Override"));
     }
 }
