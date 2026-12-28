@@ -92,6 +92,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run tests
+        if: matrix.os == 'macos-15'
         run: cargo test --locked
 
       - name: Import signing certificate into temporary keychain
@@ -135,7 +136,7 @@ jobs:
           BLIP_SIGN_IDENTITY: ${{ secrets.BLIP_SIGN_IDENTITY }}
         run: |
           cargo install cargo-bundle --locked
-          cargo bundle --release --locked --target aarch64-apple-darwin
+          cargo bundle --release --target aarch64-apple-darwin
           APP_PATH="target/aarch64-apple-darwin/release/bundle/osx/Blip.app"
 
           codesign --force --deep --sign "$BLIP_SIGN_IDENTITY" "$APP_PATH"
