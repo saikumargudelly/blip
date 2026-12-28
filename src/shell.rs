@@ -118,7 +118,7 @@ fn paint_diagonal_specular_rim(
     painter.rect_stroke(
         rect,
         egui::Rounding::same(radius),
-        egui::Stroke::new(1.0, base_col),
+        egui::Stroke::new(1.0_f32, base_col),
     );
     let tl_col = if dark_mode {
         egui::Color32::from_white_alpha(128)
@@ -135,22 +135,22 @@ fn paint_diagonal_specular_rim(
     painter.hline(
         (rect.left() + radius)..=(rect.left() + radius + span_x).min(rect.right() - radius),
         rect.top() + 0.5,
-        egui::Stroke::new(1.0, tl_col),
+        egui::Stroke::new(1.0_f32, tl_col),
     );
     painter.vline(
         rect.left() + 0.5,
         (rect.top() + radius)..=(rect.top() + radius + span_y).min(rect.bottom() - radius),
-        egui::Stroke::new(1.0, tl_col),
+        egui::Stroke::new(1.0_f32, tl_col),
     );
     painter.hline(
         (rect.right() - radius - span_x).max(rect.left() + radius)..=(rect.right() - radius),
         rect.bottom() - 0.5,
-        egui::Stroke::new(1.0, br_col),
+        egui::Stroke::new(1.0_f32, br_col),
     );
     painter.vline(
         rect.right() - 0.5,
         (rect.bottom() - radius - span_y).max(rect.top() + radius)..=(rect.bottom() - radius),
-        egui::Stroke::new(1.0, br_col),
+        egui::Stroke::new(1.0_f32, br_col),
     );
 }
 

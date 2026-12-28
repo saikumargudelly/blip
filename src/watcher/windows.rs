@@ -224,7 +224,7 @@ fn handle_clipboard_update(
         with_locked_clipboard_bytes(CF_UNICODETEXT_U32, 2, (MAX_ENTRY_BYTES + 1) * 2, |bytes| {
             let unit_count = bytes.len() / 2;
             let mut units = Vec::with_capacity(unit_count);
-            for chunk in bytes.chunks_exact(2) {
+            for chunk in bytes.as_chunks::<2>().0 {
                 let u = u16::from_ne_bytes([chunk[0], chunk[1]]);
                 if u == 0 {
                     break;

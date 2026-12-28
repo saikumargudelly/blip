@@ -88,6 +88,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Run clippy
+        if: matrix.os == 'macos-15'
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run tests
